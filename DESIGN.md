@@ -79,7 +79,7 @@ Consequences:
 
 | # | Where | Problem | Fixed in |
 |---|---|---|---|
-| P1 | `main.rs:89-93`, `272-290` | Watchdog calls `send_neutral`, which **slews one `max_step` toward neutral and then latches** (`failsafe = true`). Throttle at 2000 stays at 1990 forever (`max_step = 10`). Outputs never reach neutral. | Step 1 |
+| P1 | `main.rs:89-93`, `272-290` | Watchdog calls `send_neutral`, which **slews one `max_step` toward neutral and then latches** (`failsafe = true`). The output is stuck one `max_step` short of neutral (e.g. full throttle at `max` counts → `max - max_step`, with `max_step = 10` counts ≈ 44 µs at prescale 110) forever. Outputs never reach neutral. | Step 1 |
 | P2 | `main.rs:272-290` | `send_neutral` builds a **new** `Vec` and takes `active_outputs` by shared ref, so the software state still holds the pre-failsafe values. State diverges from hardware; the next frame slews from a stale value. | Step 1 |
 | P3 | `main.rs:99,103` | `last_message_time = now` runs for **any** parseable message, and the ignore arm covers `HEARTBEAT`/`PARAM_VALUE`/`STATUSTEXT`. A dead RC stream plus a live 1 Hz heartbeat keeps the last stick position applied (`gcs_gamepad.py` sends heartbeats) — the car drives away. | Step 2 |
 | P4 | `main.rs:104-136` | `RC_CHANNELS` (id 65) is not handled at all. Decision D3: intentionally unsupported, now documented. | Step 2/11 |
@@ -113,7 +113,7 @@ Consequences:
 | B1 | `.cargo/config.toml:1-2` | `aarch64-unknown-linux-gnu` maps to `arm-linux-gnueabihf-gcc` (wrong architecture, silently produces a broken build if used). | Step 9 |
 | B2 | `Cargo.toml:10` | `linux-embedded-hal` defaults pull `gpio-cdev`, `sysfs_gpio`, `spidev`; only `I2cdev` is used. | Step 9 |
 | B3 | `Cargo.toml:12` | `mavlink` defaults enable the `ardupilotmega` dialect (much larger than `common`) plus `udp`/`tcp`/`direct-serial`/`serde`, none of which this crate uses. Build time and binary size for nothing. | Step 9 |
-| B4 | `README.md`, `notes.md` | README describes a crossterm keyboard app with a nonexistent `arm_esc()` and the wrong binary name; no cross-compile instructions. | Step 11 |
+| B4 | `README.md`, `notes.md` | README describes a keyboard app (WASD controls, `STEER_LEFT_US` constants, `arm_esc()`, binary name `rc_car_controller`) that does not match the MAVLink bridge; no cross-compile instructions. | Step 11 |
 
 ### 2.4 Dead documentation
 
@@ -199,8 +199,14 @@ serde = { version = "1", features = ["derive"] }
 
 * Do **not** set `panic = "abort"` anywhere: `Drop` must run on panic.
 * `mavlink`'s build script requires the `git` binary (it shells out to
-  `git submodule update --init`, and ignores a non-zero exit). The message
-  definitions are vendored in the crate, so no network is needed.
+  `git submodule update --init` via `Command::status()`). Because it only
+  inspects whether git could be *spawned* — the `Err` arm of `status()` — a
+  git that runs but exits non-zero (e.g. `fatal: not a git repository` when the
+  crate lives in the cargo registry cache, which is not a git repo) is
+  **not** treated as a failure and the build continues against the vendored
+  definitions. The message definitions are vendored in the crate, so no network
+  is needed. (Verified: `cargo build --no-default-features --features
+  common,std` succeeds from a non-git directory.)
 
 ### 3.3 Final `.cargo/config.toml`
 
@@ -267,8 +273,8 @@ pub fn raw_to_us(raw: u16, min_us: u16, neutral_us: u16, max_us: u16) -> (u16, b
 
 Check with the shipped defaults (`min/neutral/max = 1000/1500/2000`): the mapping
 is the identity, so 1000→1000, 1500→1500, 2000→2000 exactly. At prescale 121 those
-become **205 / 307 / 410** counts on a 19 988 µs period, i.e. 1000.4 / 1498.4 /
-2000.6 µs — error ≤ 1.6 µs (0.1 %).
+become **205 / 307 / 410** counts on a 19 988 µs period (4.880 µs/count), i.e.
+1000.4 / 1498.1 / 2000.8 µs — error ≤ 1.9 µs (0.13 %, at neutral).
 
 `prescale_for_hz` assumes `hz >= 24` (config validation guarantees `24..=1526`, so
 `div` is never zero and the result is always inside `3..=255`).
@@ -363,6 +369,9 @@ position; only `RC_CHANNELS_OVERRIDE` refreshes the watchdog.
 4. Add a one-time `info!` on the first accepted frame naming `system_id`, and a
    `warn!` if the first frame has not arrived 2 s after start ("no RC overrides
    received — check basestation/WFB link"). Optional but cheap on the bench.
+   To keep this, have `recv_frame` return `Option<(MavHeader, [u16; 8])>` (the
+   header is cheap to carry); only `parse_rc_override` is pure/header-free (see
+   Step 4 item 4 and the Step 10 test).
 5. Leave `RC_CHANNELS` (id 65) unhandled; it is documented in Step 11.
 
 **Verify:** `cargo test`, `cargo clippy`. On the bench (Step 12): stop the
@@ -401,7 +410,10 @@ field; stale config keys are rejected instead of ignored.
    in config order (validation already guarantees unique `pwm_channel`). Update
    `main.rs`: build `active_outputs` by iterating `app.channels`, store `min`/`max`
    on each `AbsoluteControlOutput`, and have `apply_all` clamp against the output's
-   own bounds — the per-write lookup disappears.
+   own bounds — the per-write lookup disappears. Also update the startup log line
+   (`config.rs:203`, currently `result.channel_count()`) to count `app.channels`;
+   `channel_bounds`' only other caller is `apply_all` at `main.rs:253`, which item 5
+   removes.
 
 **Verify:** `cargo test`; then hand-edit `config.toml` (e.g. `mavlink_channel = 0`)
 and confirm the process exits with a clear message and non-zero status, before any
@@ -416,20 +428,24 @@ I2C write. `cargo clippy`.
 **Files:** `src/main.rs`, `src/pwm.rs`.
 
 **Do:**
-1. `pwm.rs`: delete `clamp_to_channel` and its 3 tests; delete the `i32::MAX`
-   branch in `scaled_to_pwm` (keep `scaled_to_pwm`, still used by
-   `mavlink_raw_to_pwm`; **both are deleted in Step 5** — if you prefer, skip
-   straight to Step 5 and delete all of it then).
+1. `pwm.rs`: delete `clamp_to_channel` and its 3 tests (`clamp_above_max…`,
+   `clamp_below_min…`, `clamp_in_range…`). The `i32::MAX` sentinel branch in
+   `scaled_to_pwm` is also dead (S5), but deleting it here would break
+   `scaled_neutral_magic_returns_neutral` — so **leave it for now**: `scaled_to_pwm`
+   and `mavlink_raw_to_pwm` are both deleted wholesale in Step 5 item 4, which
+   removes the branch and its test together. (If you prefer, skip straight to Step 5
+   and delete all of it there.)
 2. `main.rs`: delete `to_pca_channel`; use `Channel::try_from(ch as u8)`
    (`pca9685::Channel` implements `TryFrom<u8>`, `Error = ()`).
 3. `main.rs`: hoist the receive buffer as `let mut buf = [0u8; 280];` (max MAVLink v2
    frame incl. signature) before the loop, and call
    `udp.set_read_timeout(Some(Duration::from_millis(50)))?` **once** after bind.
 4. Replace the three `Vec<u16>` constructions with a fixed `[u16; 8]`. Introduce
-   the pure `fn parse_rc_override(data: &[u8]) -> Option<[u16; 8]>` (wrapping the
-   existing `parse_mavlink` + a `MavMessage::RC_CHANNELS_OVERRIDE` match), and keep a
-   thin `recv_frame(&socket, &mut buf) -> Option<[u16; 8]>` around it. `main` only
-   ever sees `Option<[u16; 8]>` from now on.
+   the pure, header-free `fn parse_rc_override(data: &[u8]) -> Option<[u16; 8]>`
+   (wrapping the existing `parse_mavlink` + a `MavMessage::RC_CHANNELS_OVERRIDE`
+   match), and keep a thin `recv_frame(&socket, &mut buf) ->
+   Option<(MavHeader, [u16; 8])>` around it — the header is carried so Step 2's
+   `info!`/`warn!` still work; `main` sees `(MavHeader, [u16; 8])` from now on.
 5. In `process_raw_channels`, drop the `position()` scan and the unreachable
    `None` branch: `active_outputs` is built once at startup in `app.channels`
    order, so iterate `app.channels.iter().zip(active_outputs.iter_mut())`.
@@ -461,8 +477,11 @@ pulses at 50 Hz; out-of-range inputs warn once per excursion.
    `counts_for_us(1000/1500/2000, 121) == 205/307/410`, monotonic, saturates at 4095).
 4. Replace `mavlink_raw_to_pwm`/`scaled_to_pwm` with `control`-level
    `raw_to_us(raw, min_us, neutral_us, max_us) -> (u16, bool)` (§3.4). Delete
-   `guard_pwm_value`, `clamp_to_channel`, the `LogCapture` test harness, and their
-   tests. Keep `slew` and its tests.
+   `scaled_to_pwm`, `mavlink_raw_to_pwm`, `guard_pwm_value`, the `LogCapture` test
+   harness, the `MAVLINK_CHANNEL_*_RAW` constants, and all of their tests — that is
+   the 10 `scaled_*`/`asymmetric_*` tests, the 5 `raw_*` tests, and the 4 `guard_*`
+   tests (19 tests total). `clamp_to_channel` and its 3 tests were already removed in
+   Step 4 item 1. Keep `slew` and its 7 tests.
 5. Wire the main loop to the µs path: `duty = counts_for_us(slew(current_us, target_us, max_step_us), prescale)`.
 6. Out-of-range logging: add a temporary `oob_warned: bool` to
    `AbsoluteControlOutput` (Step 6 moves it to `ChannelState`). On a new excursion
@@ -813,20 +832,25 @@ commit message or PR description.
 
 ## 6. Environment note for the implementer
 
-This workspace has **no Rust toolchain and no cross linker installed**
-(`which arm-linux-gnueabihf-gcc` → not found; `rustc`/`cargo`/`rustup` absent;
-`~/.cargo/registry` empty). Consequences:
+This workspace ships with **no vendored dependencies and no cross linker**, and
+**no default Rust toolchain configured** (`rustc`/`cargo`/`rustup` live in
+`/usr/local/cargo/bin/` but `rustup default` is unset, so a bare `cargo` errors
+"could not choose a version … no default is configured"). `which
+arm-linux-gnueabihf-gcc` → not found; `~/.cargo/registry` is empty (deps are
+fetched from crates.io on the first build). Consequences:
 
-* `cargo test` / `cargo build` cannot be executed here. Write the code so tests are
-  obviously correct, then run the checklist on a machine with Rust ≥ 1.80 (or on
-  the Pi itself, which also removes the glibc-skew risk).
-* For an offline/pre-fetch-free environment, note that `mavlink`'s build script
-  needs the `git` binary but **not** network access (message definitions are
-  vendored in the crate).
-* If a toolchain later becomes available here, the minimum viable check is
+* Write the code so tests are obviously correct. The minimum viable check is
   `cargo test` + `cargo clippy --all-targets -- -D warnings`; the armv7 build
   additionally needs `rustup target add armv7-unknown-linux-gnueabihf` and
   `gcc-arm-linux-gnueabihf`.
+* To run the host checks here, pick a toolchain (Rust ≥ 1.80, mavlink 0.17's
+  MSRV): `rustup default stable` (downloads rustc/cargo) and let the first
+  `cargo build` fetch the crate index/dependencies from crates.io. A host build
+  then works; the checklist should still be run on a machine with Rust ≥ 1.80 or
+  on the Pi itself, which also removes the glibc-skew risk.
+* For an offline/pre-fetch-free environment, note that `mavlink`'s build script
+  needs the `git` binary but **not** network access (message definitions are
+  vendored in the crate).
 
 ## 7. Risks and rollback
 
