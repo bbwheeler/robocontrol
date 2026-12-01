@@ -66,6 +66,7 @@ fn main() -> Result<()> {
             pwm_channel: ch_block.pwm_channel,
             channel,
             value: ch_block.neutral,
+            neutral: ch_block.neutral,
         });
     }
     apply_all(&mut pwm_dev, &app, &active_outputs).context("apply startup neutral outputs")?;
@@ -85,10 +86,12 @@ fn main() -> Result<()> {
                 // watchdog first engages. While latched, skip the redundant I2C
                 // write on each subsequent loop iteration. `last_message_time` is
                 // deliberately NOT reset, so the latch holds until a real MAVLink
-                // message arrives (which re-arms the system below).
+                // message arrives (which re-arms the system below). Neutral is
+                // reached in one step and `active_outputs` is updated in place,
+                // so software state matches the hardware.
                 if !failsafe {
                     log::warn!("Watchdog timeout ({}ms) going neutral", WATCHDOG_MS);
-                    send_neutral(&mut pwm_dev, &app, &active_outputs)?;
+                    send_neutral(&mut pwm_dev, &app, &mut active_outputs)?;
                     failsafe = true;
                 }
                 continue;
@@ -187,6 +190,7 @@ fn process_raw_channels(
                     pwm_channel: ch_block.pwm_channel,
                     channel,
                     value: duty,
+                    neutral: ch_block.neutral,
                 });
             }
         }
@@ -263,30 +267,22 @@ fn apply_all(pwm_dev: &mut Pca9685<I2cdev>, app: &AppConfig, outputs: &[pwm::Abs
     Ok(())
 }
 
-/// Send neutral to all channels (watchdog failsafe).
+/// Drive all channels to their configured `neutral` (watchdog failsafe).
 ///
-/// Applies *slewed* neutral: each channel moves toward its configured
-/// `neutral` value limited by `max_step`. This is **not** a dedicated ESC
-/// disarm (low-pulse) sequence — a hard disconnect relies on the ESC's own
-/// watchdog/failsafe behavior, plus this slewed-to-neutral output.
-fn send_neutral(pwm_dev: &mut Pca9685<I2cdev>, app: &AppConfig, active_outputs: &[pwm::AbsoluteControlOutput]) -> Result<()> {
-    let mut neutral_outputs: Vec<pwm::AbsoluteControlOutput> = Vec::new();
-    for ch_block in app.channel_blocks.iter().flatten() {
-        let prev = active_outputs.iter().find(|o| o.pwm_channel == ch_block.pwm_channel);
-        let new_value = match prev {
-            Some(p) => pwm::slew(p.value, ch_block.neutral, ch_block.max_step),
-            None => ch_block.neutral,
-        };
-        let channel = to_pca_channel(ch_block.pwm_channel)
-            .with_context(|| format!("pwm_channel {} is out of range (valid 0..=15)", ch_block.pwm_channel))?;
-        neutral_outputs.push(pwm::AbsoluteControlOutput {
-            pwm_channel: ch_block.pwm_channel,
-            channel,
-            value: new_value,
-        });
-    }
-    apply_all(pwm_dev, app, &neutral_outputs).context("apply watchdog PWM outputs")?;
-    Ok(())
+/// Neutral is applied in **one step**, not slewed: safety beats smoothness, and
+/// slewing toward neutral meant a channel could sit one `max_step` short of
+/// neutral forever. The active output state is updated in place, so software
+/// and hardware agree and control later resumes from neutral.
+///
+/// This is **not** a dedicated ESC disarm (low-pulse) sequence — a hard
+/// disconnect relies on the ESC's own watchdog/failsafe behavior.
+fn send_neutral(
+    pwm_dev: &mut Pca9685<I2cdev>,
+    app: &AppConfig,
+    active_outputs: &mut [pwm::AbsoluteControlOutput],
+) -> Result<()> {
+    pwm::snap_to_neutral(active_outputs);
+    apply_all(pwm_dev, app, active_outputs).context("apply watchdog PWM outputs")
 }
 
 /// Convert the config's raw PWM channel number (0–15) into the pca9685 Channel enum.

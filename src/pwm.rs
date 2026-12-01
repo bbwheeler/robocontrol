@@ -32,11 +32,15 @@ const APP_RAW_PULSE_MAX: i32 = 2000;
 const SCALED_BOUND: i32 = 10_000;
 
 /// Represents a per-channel PWM output value and its associated hardware channel.
+///
+/// `neutral` carries the channel's configured neutral from `config.toml` so the
+/// failsafe can snap every output to neutral without a config lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AbsoluteControlOutput {
     pub pwm_channel: u8,
     pub channel: Channel,
     pub value: u16,
+    pub neutral: u16,
 }
 
 /// Slew-rate-limited PWM step: moves `current` toward `target` by at most `max_step`.
@@ -51,6 +55,19 @@ pub fn slew(current: u16, target: u16, max_step: u16) -> u16 {
         (current + max_step).min(target)
     } else {
         (current.saturating_sub(max_step)).max(target)
+    }
+}
+
+/// Drive every output straight to its own configured `neutral` in one step.
+///
+/// This is the watchdog failsafe: intentionally **not** slewed. Safety beats
+/// smoothness — a car must lose throttle now, not after `max_step`-sized
+/// increments. Mutating the outputs in place (instead of building a separate
+/// neutral list) keeps the software state identical to what is later written
+/// to the hardware, so control resumes from neutral rather than a stale value.
+pub fn snap_to_neutral(outputs: &mut [AbsoluteControlOutput]) {
+    for output in outputs {
+        output.value = output.neutral;
     }
 }
 
@@ -189,6 +206,69 @@ mod tests {
         // current < max_step: (current + max_step) = 110, min(110, target=300) = 110
         let result = slew(10, 300, 100);
         assert_eq!(result, 110);
+    }
+
+    // ── failsafe (snap to neutral) tests ──
+
+    fn output(
+        pwm_channel: u8,
+        channel: Channel,
+        value: u16,
+        neutral: u16,
+    ) -> AbsoluteControlOutput {
+        AbsoluteControlOutput {
+            pwm_channel,
+            channel,
+            value,
+            neutral,
+        }
+    }
+
+    #[test]
+    fn snap_to_neutral_reaches_neutral_in_one_step() {
+        // Outputs sitting at (or beyond) full deflection must land exactly on
+        // their configured neutral immediately — a single `max_step` toward
+        // neutral is a safety failure.
+        let mut outputs = [
+            output(0, Channel::C0, 550, 400),
+            output(1, Channel::C1, 200, 400),
+            output(2, Channel::C2, 600, 350),
+        ];
+
+        snap_to_neutral(&mut outputs);
+
+        assert_eq!(
+            outputs.iter().map(|o| o.value).collect::<Vec<_>>(),
+            vec![400, 400, 350]
+        );
+    }
+
+    #[test]
+    fn snap_to_neutral_is_idempotent_and_preserves_channel_mapping() {
+        let mut outputs = [output(3, Channel::C3, 900, 300)];
+
+        snap_to_neutral(&mut outputs);
+        let after_first = outputs[0];
+        assert_eq!(after_first.value, 300);
+        // The hardware mapping must be untouched: the applied counts come from
+        // these fields, so changing them would write neutral to the wrong pin.
+        assert_eq!(after_first.pwm_channel, 3);
+        assert_eq!(after_first.channel, Channel::C3);
+
+        snap_to_neutral(&mut outputs);
+        assert_eq!(outputs[0], after_first);
+    }
+
+    #[test]
+    fn control_resumes_from_neutral_after_failsafe() {
+        // Software state must agree with the hardware after the failsafe, so a
+        // later full-stick frame slews from neutral instead of a stale value.
+        let mut outputs = [output(1, Channel::C1, 600, 400)];
+
+        snap_to_neutral(&mut outputs);
+
+        assert_eq!(outputs[0].value, 400);
+        assert_eq!(slew(outputs[0].value, 600, 10), 410);
     }
 
     // ── clamp_to_channel tests ──
