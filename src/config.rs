@@ -366,6 +366,25 @@ mod tests {
     }
 
     #[test]
+    fn config_file_is_discovered_by_name() {
+        // `load()` reads the file with `File::with_name("config")`, which lets
+        // the `config` crate infer the format from the extension. Only the
+        // `toml` feature is enabled (Step 9), so this guards that the shipped
+        // `config.toml` is still found and parsed. `cargo test` runs with the
+        // crate root as the working directory, so the relative name resolves.
+        let raw: RawConfig = config::Config::builder()
+            .add_source(config::File::with_name("config"))
+            .build()
+            .expect("config.toml must be discoverable by name")
+            .try_deserialize()
+            .expect("config.toml must deserialize");
+        let cfg = AppConfig::from_raw(raw).expect("shipped config is valid");
+
+        assert_eq!(cfg.static_config.mav.port, 14550);
+        assert_eq!(cfg.channels.len(), 2);
+    }
+
+    #[test]
     fn valid_asymmetric_calibration_is_accepted() {
         // min/neutral/max need not be symmetric around neutral.
         let cfg = from_toml_str(&doc(&[

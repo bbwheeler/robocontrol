@@ -190,11 +190,11 @@ max_step_us = 20
 name = "robocontrol"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.80"   # mavlink 0.17 requires it
+rust-version = "1.85"   # highest floor in the graph: config 0.15 (Step 9)
 
 [dependencies]
 anyhow = "1"
-config = "0.15"
+config = { version = "0.15", default-features = false, features = ["toml"] }
 ctrlc = { version = "3", features = ["termination"] }
 env_logger = "0.11"
 linux-embedded-hal = { version = "0.4", default-features = false, features = ["i2c"] }
@@ -204,6 +204,11 @@ pwm-pca9685 = { version = "1.0", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 ```
 
+* Only TOML is read, so `config` runs with `features = ["toml"]` (added in
+  Step 9; the default set also pulls JSON, YAML, INI, RON, JSON5, `async` and
+  `convert-case`). See `docs/step-09-build-hardening.md`.
+* `rust-version` is 1.85 rather than 1.80: `mavlink 0.17` needs 1.80, but
+  `config 0.15` and its `toml 1.x` dependencies need 1.85.
 * Do **not** set `panic = "abort"` anywhere: `Drop` must run on panic.
 * `mavlink`'s build script requires the `git` binary (it shells out to
   `git submodule update --init` via `Command::status()`). Because it only
@@ -213,7 +218,9 @@ serde = { version = "1", features = ["derive"] }
   **not** treated as a failure and the build continues against the vendored
   definitions. The message definitions are vendored in the crate, so no network
   is needed. (Verified: `cargo build --no-default-features --features
-  common,std` succeeds from a non-git directory.)
+  common,std` succeeds from a non-git directory. Verified in Step 9: a `PATH`
+  without `git` fails the build with `error: Git is not installed or could not
+  be found.`, so `sudo apt install git` is a hard build prerequisite.)
 
 ### 3.3 Final `.cargo/config.toml`
 
@@ -224,6 +231,13 @@ linker = "arm-linux-gnueabihf-gcc"
 
 Delete the `aarch64-unknown-linux-gnu` stanza. Do **not** add a `[build] target`,
 so host `cargo test` keeps working.
+
+Cross toolchain on a Debian/Ubuntu host: `gcc-arm-linux-gnueabihf` **and**
+`libc6-dev-armhf-cross` (the latter supplies the armhf `Scrt1.o`/`crti.o`;
+without it the link fails). The resulting binary requires glibc **≥ 2.34** on the
+Pi, so a bookworm Pi (2.36) is fine and a bullseye Pi (2.31) needs a native
+build. Measured with `readelf --version-info`; details in
+`docs/step-09-build-hardening.md`.
 
 ### 3.4 Core math (implement exactly)
 
@@ -667,15 +681,17 @@ servo/ESC returns to neutral, log line present, no pulse stuck.
 
 ---
 
-### Step 9 — Build and cross-compile hardening (B1, B2, B3)
+### Step 9 — Build and cross-compile hardening (B1, B2, B3) — done
 
 **Goal:** minimal dependency graph, one correct linker config, documented commands.
 
-**Files:** `Cargo.toml`, `.cargo/config.toml`, `Cargo.lock` (regenerated).
+**Files:** `Cargo.toml`, `.cargo/config.toml`, `Cargo.lock` (regenerated),
+`src/config.rs` (one guard test). Record: `docs/step-09-build-hardening.md`.
 
 **Do:**
 1. Apply §3.2 (`linux-embedded-hal` with `default-features = false, features = ["i2c"]`,
-   `mavlink` with `default-features = false, features = ["std", "common"]`).
+   `mavlink` with `default-features = false, features = ["std", "common"]`,
+   `config` with `default-features = false, features = ["toml"]`).
    Leave `serde` (needed by `config`), `anyhow`, `log`, `env_logger`, `pwm-pca9685`.
 2. Apply §3.3 (delete the `aarch64` stanza).
 3. `cargo build` + `cargo tree` to confirm `gpio-cdev`, `sysfs_gpio`, `spidev` are
@@ -686,9 +702,12 @@ servo/ESC returns to neutral, log line present, no pulse stuck.
    script ignores that; the XML definitions are vendored). Document
    `sudo apt install git` as a build prerequisite.
 5. Regenerate and commit `Cargo.lock`.
+6. Cross-build once on a machine with the toolchain (§3.3 prerequisites) and
+   record the artefact's ELF attributes and glibc floor for the README.
 
 **Verify:** `cargo build` (host), `cargo test`, `cargo clippy`;
 `cargo tree -e features -i mavlink` shows only `common` + `std`.
+Measured: `Cargo.lock` 147 → 95 packages, cross release binary 3.77 MB → 2.62 MB.
 
 ---
 
@@ -803,13 +822,15 @@ every key in `config.toml` appears in the README table.
 **Do (cross build, on a host with the toolchain):**
 ```bash
 rustup target add armv7-unknown-linux-gnueabihf
-# Debian/Ubuntu host linker:
-sudo apt install gcc-arm-linux-gnueabihf git
+# Debian/Ubuntu host linker (`libc6-dev-armhf-cross` supplies Scrt1.o/crti.o):
+sudo apt install gcc-arm-linux-gnueabihf libc6-dev-armhf-cross git
 cargo build --release --target armv7-unknown-linux-gnueabihf
 file target/armv7-unknown-linux-gnueabihf/release/robocontrol   # ARM, EABI5, hard-float
 ```
 glibc skew: the cross toolchain's glibc must be ≤ the Pi's. On a newer host you get
-`version 'GLIBC_2.xx' not found` at runtime. If that happens, build **on the Pi**
+`version 'GLIBC_2.xx' not found` at runtime. The bookworm cross build made in
+Step 9 needs **GLIBC_2.34**, so it runs on a bookworm Pi (2.36) and not on
+bullseye (2.31). If that happens, build **on the Pi**
 (`cargo build --release`, Pi 3B handles this crate in a few minutes with `-j3`) or
 use a matching cross image. Document whichever path you used.
 
@@ -871,6 +892,15 @@ fetched from crates.io on the first build). Consequences:
 * For an offline/pre-fetch-free environment, note that `mavlink`'s build script
   needs the `git` binary but **not** network access (message definitions are
   vendored in the crate).
+
+**Update after Step 9.** The conditions above no longer hold in this workspace.
+`rustup default stable` resolved to rustc 1.100.1, `~/.cargo/registry` is
+populated, and both the armv7 std target and the cross toolchain are installed
+(`apt install gcc-arm-linux-gnueabihf libc6-dev-armhf-cross git`), so
+`cargo build --release --target armv7-unknown-linux-gnueabihf` runs here and the
+checklist item above is met. What is still missing is a Pi: the artefact cannot
+be executed, so every bench item waits for Step 12. Toolchain details and the
+measured glibc floor (2.34) are in `docs/step-09-build-hardening.md`.
 
 ## 7. Risks and rollback
 
