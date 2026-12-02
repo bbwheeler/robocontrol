@@ -1,6 +1,8 @@
 # RoboControl — Design & Implementation Plan
 
-Status: plan only. No source changes have been made yet.
+Status: Steps 1–11 are implemented on branch `review/simplify-robocontrol`. Step
+12 is bench verification on a Pi: the cross build is already verified, but the
+program has not yet been exercised against real hardware.
 Scope: make `robocontrol` a small, correct, testable bridge from MAVLink
 `RC_CHANNELS_OVERRIDE` over UDP to PCA9685 servo/ESC pulses, with defaults that
 actually produce 1000/1500/2000 µs and a failsafe that actually reaches neutral.
@@ -10,7 +12,7 @@ actually produce 1000/1500/2000 µs and a failsafe that actually reaches neutral
 ## 1. Architecture
 
 ```
-basetation (gcs_gamepad.py)
+basestation (gcs_gamepad.py)
   pygame sticks → RC_CHANNELS_OVERRIDE (64 Hz, sysid 255, udpout → :14550)
         │
         ▼  WFB-NG transparent UDP tunnel (no special handling)
@@ -126,14 +128,18 @@ mark them historical at the top, spend no further effort.
 
 ```
 src/
-  main.rs      ~120 lines  wiring: load config, bind socket, watchdog loop, Ctrl+C
-  config.rs    ~150 lines  serde types + validation (unit tested)
-  control.rs   ~120 lines  pure state: raw→target µs, slew, failsafe  (unit tested)
-  pwm.rs       ~140 lines  µs↔counts math (unit tested) + Output hardware wrapper + Drop
+  main.rs      ~210 lines  wiring: load config, bind socket, watchdog loop, Ctrl+C
+  config.rs    ~230 lines  serde types + validation (unit tested)
+  control.rs   ~210 lines  pure state: raw→target µs, slew, failsafe  (unit tested)
+  pwm.rs       ~125 lines  µs↔counts math (unit tested) + Output hardware wrapper + Drop
 config.toml              shipped, calibrated defaults
 .cargo/config.toml       armv7 linker only
 Cargo.toml               trimmed features
+docs/                    per-step implementation records
 ```
+
+Line counts exclude the inline `#[cfg(test)]` modules that live at the bottom of
+each source file (the bulk of `config.rs` and `control.rs`).
 
 Dependency direction: `main → {config, control, pwm}`, `pwm → control`, `control → config`.
 No cycles, no `mod` is hardware-coupled except `pwm::Output`.
@@ -782,7 +788,7 @@ fn rc_override_round_trip() {
 
 ---
 
-### Step 11 — Documentation (B4)
+### Step 11 — Documentation (B4) — done
 
 **Goal:** the docs describe the program that exists.
 

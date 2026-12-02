@@ -1,3 +1,6 @@
+> **Historical document, preserved for reference — superseded by DESIGN.md and
+> the current implementation.**
+
 Here's my plan:
 
      1. Remove unused crossterm from Cargo.toml
