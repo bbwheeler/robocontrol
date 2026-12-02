@@ -195,7 +195,7 @@ rust-version = "1.80"   # mavlink 0.17 requires it
 [dependencies]
 anyhow = "1"
 config = "0.15"
-ctrlc = "3"
+ctrlc = { version = "3", features = ["termination"] }
 env_logger = "0.11"
 linux-embedded-hal = { version = "0.4", default-features = false, features = ["i2c"] }
 log = "0.4"
@@ -645,7 +645,8 @@ the same numbers derived from `config.toml` itself.
 **Goal:** Ctrl+C, SIGTERM, `?` errors and panics all leave the outputs at neutral
 instead of holding the last stick command.
 
-**Files:** `src/main.rs`, `Cargo.toml` (add `ctrlc = "3"`).
+**Files:** `src/main.rs`, `Cargo.toml`
+(add `ctrlc = { version = "3", features = ["termination"] }`).
 
 **Do:**
 1. Change `fn main() -> Result<()>` to

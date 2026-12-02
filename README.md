@@ -164,4 +164,5 @@ const PCA9685_ADDRESS: u8 = 0x41;  // e.g., A0 tied high
 - **Always** test with the car's drive wheels off the ground first.
 - Start with a small `THROTTLE_STEP_US` (e.g., 25 µs) and increase gradually.
 - The program sends a neutral-throttle pulse on startup (ESC arming) and drives all channels neutral on the 500 ms watchdog failsafe when MAVLink messages stop arriving.
+- SIGINT (Ctrl+C), SIGTERM (systemd stop) and fatal errors drive every channel to neutral before exit. SIGKILL cannot be handled; the ESC's own failsafe is the last resort.
 - If the program crashes, the ESC will see no signal and most will failsafe to neutral.

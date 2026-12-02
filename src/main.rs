@@ -17,6 +17,9 @@ use anyhow::{Context, Result};
 use mavlink::common::MavMessage;
 use mavlink::peek_reader::PeekReader;
 use std::net::UdpSocket;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// No `RC_CHANNELS_OVERRIDE` for this long → outputs snap to neutral.
@@ -25,8 +28,32 @@ const WATCHDOG: Duration = Duration::from_millis(500);
 /// If no RC frame has arrived this long after start, say so once.
 const NO_RC_WARN_AFTER: Duration = Duration::from_secs(2);
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
     env_logger::init();
+
+    // `run` owns `Output`, so every exit path — a `?` error, a panic caught by
+    // the unwinder, or a normal return — drops it and drives neutral before
+    // anything is reported here. Never enable `panic = "abort"` in Cargo.toml:
+    // it skips `Drop` and leaves the last pulse on the chip.
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            log::error!("{e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
+    // SIGINT (Ctrl+C) and SIGTERM (systemd stop) flip this flag; the loop below
+    // checks it once per 50 ms receive timeout, so shutdown is prompt and `Drop`
+    // still runs. SIGKILL cannot be handled — the ESC's own failsafe is last.
+    let stop = Arc::new(AtomicBool::new(false));
+    ctrlc::set_handler({
+        let stop = Arc::clone(&stop);
+        move || stop.store(true, Ordering::Relaxed)
+    })
+    .context("install SIGINT/SIGTERM handler")?;
 
     let cfg = config::load().context("failed to load config")?;
 
@@ -77,7 +104,7 @@ fn main() -> Result<()> {
     let mut rc_seen = false;
     let mut no_rc_warned = false;
 
-    loop {
+    while !stop_requested(&stop) {
         // `None` covers a timeout, an unparseable datagram and any non-RC
         // message — none of which may refresh the watchdog or move the outputs.
         match recv_frame(&socket, &mut buf) {
@@ -119,6 +146,14 @@ fn main() -> Result<()> {
             }
         }
     }
+
+    log::info!("shutdown requested");
+    Ok(())
+}
+
+/// Whether a signal handler has asked the loop to stop.
+fn stop_requested(stop: &AtomicBool) -> bool {
+    stop.load(Ordering::Relaxed)
 }
 
 /// Receive the next RC frame from the UDP socket.
@@ -202,6 +237,14 @@ mod tests {
             chan3_raw: chan3,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn stop_is_only_requested_after_the_flag_is_set() {
+        let stop = AtomicBool::new(false);
+        assert!(!stop_requested(&stop));
+        stop.store(true, Ordering::Relaxed);
+        assert!(stop_requested(&stop));
     }
 
     #[test]
