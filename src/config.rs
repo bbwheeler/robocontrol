@@ -28,6 +28,10 @@ const FREQUENCY_HZ: RangeInclusive<u16> = 24..=1526;
 /// Servo/ESC pulse-width range accepted from `config.toml`, in microseconds.
 const PULSE_US: RangeInclusive<u16> = 500..=2500;
 
+/// Slew limit per received frame, in microseconds. 500 µs is a whole
+/// centre→full deflection, so a larger step would mean no smoothing at all.
+const MAX_STEP_US: RangeInclusive<u16> = 1..=500;
+
 /// 7-bit I2C address space.
 const I2C_MAX_ADDRESS: u8 = 0x7F;
 
@@ -176,8 +180,11 @@ fn validate(raw: &RawConfig) -> Result<()> {
                 raw.pwm.frequency_hz,
             );
         }
-        if ch.max_step_us == 0 {
-            bail!("channel[{i}]: max_step_us must be at least 1");
+        if !MAX_STEP_US.contains(&ch.max_step_us) {
+            bail!(
+                "channel[{i}]: max_step_us {} is out of range (valid 1..=500 us)",
+                ch.max_step_us,
+            );
         }
         if !seen_pwm.insert(ch.pwm_channel) {
             bail!(
@@ -341,6 +348,21 @@ mod tests {
                 (205, 307, 410)
             );
         }
+
+        // Feel envelope (DESIGN Step 7): one sweep is a centre→full deflection,
+        // 500 µs with this calibration. Steering must stay snappy, throttle
+        // smooth, at the basestation's nominal 64 Hz.
+        let sweep_us = |ch: &ChannelConfig| crate::control::travel_time_us(500, ch.max_step_us);
+        let (steering, throttle) = (sweep_us(&cfg.channels[0]), sweep_us(&cfg.channels[1]));
+        assert_eq!((steering, throttle), (109_375, 390_625), "109 ms / 391 ms");
+        assert!(
+            (80_000..=140_000).contains(&steering),
+            "steering {steering} us"
+        );
+        assert!(
+            (300_000..=500_000).contains(&throttle),
+            "throttle {throttle} us"
+        );
     }
 
     #[test]
@@ -472,12 +494,23 @@ mod tests {
 
     #[test]
     fn zero_max_step_is_rejected() {
-        // A zero step can never reach the target (Step 7 tightens the range).
+        // A zero step can never reach the target.
         let toml = doc(&[Ch {
             max_step_us: 0,
             ..Default::default()
         }]);
-        assert_rejected(&toml, "max_step_us must be at least 1");
+        assert_rejected(&toml, "max_step_us 0 is out of range");
+    }
+
+    #[test]
+    fn max_step_above_500us_is_rejected() {
+        // 500 µs is the whole centre→full deflection: a bigger step is not a
+        // slew limit at all.
+        let toml = doc(&[Ch {
+            max_step_us: 501,
+            ..Default::default()
+        }]);
+        assert_rejected(&toml, "max_step_us 501 is out of range");
     }
 
     #[test]

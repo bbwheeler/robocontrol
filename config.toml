@@ -13,7 +13,11 @@ frequency_hz = 50
 port = 14550
 
 # Channel 0: steering servo (MAVLink chan1).
-# 80 us per received frame ≈ 5120 us/s → full 500 us sweep in ~7 frames ≈ 110 ms.
+# The slew limit is per received RC frame (nominal 64 Hz, 15.625 ms/frame):
+# 80 us/frame = 5120 us/s, so a centre->full deflection (500 us) takes
+# ceil(500/80) = 7 frames = 109 ms, and full lock (1000 us) 13 frames = 203 ms.
+# Losing half the frames doubles these times; the limit is deliberately
+# frame-based rather than time-based (DESIGN.md D4).
 [[channel]]
 pwm_channel = 0
 mavlink_channel = 1
@@ -23,7 +27,10 @@ max_us = 2000
 max_step_us = 80
 
 # Channel 1: throttle ESC (MAVLink chan3).
-# 20 us per frame ≈ 1280 us/s → full 500 us sweep in 25 frames ≈ 390 ms.
+# 20 us/frame = 1280 us/s: a centre->full deflection (500 us) takes
+# ceil(500/20) = 25 frames = 391 ms, and full travel (1000 us) 50 frames =
+# 781 ms. Three times slower than steering on purpose: a full-stick jump must
+# not slam the ESC.
 [[channel]]
 pwm_channel = 1
 mavlink_channel = 3

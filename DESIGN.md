@@ -156,7 +156,11 @@ frequency_hz = 50
 port = 14550
 
 # Channel 0: steering servo (MAVLink chan1).
-# 80 us per received frame ≈ 5120 us/s → full 500 us sweep in ~7 frames ≈ 110 ms.
+# The slew limit is per received RC frame (nominal 64 Hz, 15.625 ms/frame):
+# 80 us/frame = 5120 us/s, so a centre->full deflection (500 us) takes
+# ceil(500/80) = 7 frames = 109 ms, and full lock (1000 us) 13 frames = 203 ms.
+# Losing half the frames doubles these times; the limit is deliberately
+# frame-based rather than time-based (DESIGN.md D4).
 [[channel]]
 pwm_channel = 0
 mavlink_channel = 1
@@ -166,7 +170,10 @@ max_us = 2000
 max_step_us = 80
 
 # Channel 1: throttle ESC (MAVLink chan3).
-# 20 us per frame ≈ 1280 us/s → full 500 us sweep in 25 frames ≈ 390 ms.
+# 20 us/frame = 1280 us/s: a centre->full deflection (500 us) takes
+# ceil(500/20) = 25 frames = 391 ms, and full travel (1000 us) 50 frames =
+# 781 ms. Three times slower than steering on purpose: a full-stick jump must
+# not slam the ESC.
 [[channel]]
 pwm_channel = 1
 mavlink_channel = 3
@@ -605,20 +612,31 @@ three lines in the loop above.
 **Goal:** full-deflection response in the target envelope, independent of camera
 jitter, with the numbers documented next to the values.
 
-**Files:** `config.toml`, `README.md` (later), `src/control.rs` (validation only).
+A "sweep" here is one **centre→full stick deflection**: 500 µs with the shipped
+1000/1500/2000 µs calibration. Extreme→extreme (1000 µs) is quoted separately
+because the two round differently — one 1000 µs move is 13 frames, not
+2 × 7 = 14. The step applies per received frame at the nominal 64 Hz.
+
+**Files:** `config.toml`, `src/config.rs` (validation), `src/control.rs` (feel
+model + tests), `DESIGN.md`, `docs/step-07-slew-tuning.md`.
 
 **Do:**
 1. Ship `max_step_us = 80` (steering) and `20` (throttle):
-   * steering: 500 µs / 80 = 7 frames → **~109 ms**, 5120 µs/s.
-   * throttle: 500 µs / 20 = 25 frames → **~391 ms**, 1280 µs/s.
-2. Validate `1..=500` for `max_step_us` in config; reject 0.
+   * steering: ceil(500/80) = 7 frames → **109 ms**, 5120 µs/s; 1000 µs
+     lock-to-lock = 13 frames = 203 ms.
+   * throttle: ceil(500/20) = 25 frames → **391 ms**, 1280 µs/s; 1000 µs
+     full travel = 50 frames = 781 ms.
+2. Validate `1..=500` for `max_step_us` in config; reject 0 and anything larger
+   than one whole deflection (no smoothing left).
 3. Document in `config.toml` comments that the step is **per received frame** at a
    nominal 64 Hz, that 50 % packet loss doubles the sweep time, and that a
    time-based slew was rejected to keep the code pure (D4).
 4. Do **not** add a deadband (§1.1: the basestation already applies 8 % + expo).
 
-**Verify:** `cargo test`; unit test (Step 10) asserting 1500→2000 at step 20 takes
-exactly 25 frames.
+**Verify:** `cargo test`; the `control` feel tests assert 500 µs at 80 → 7
+frames / 109 ms and at 20 → 25 frames / 391 ms, that throttle stays inside
+300–500 ms, and that steering is ≥ 3× snappier; the shipped-config test asserts
+the same numbers derived from `config.toml` itself.
 
 ---
 
@@ -799,8 +817,9 @@ use a matching cross image. Document whichever path you used.
 2. `RUST_LOG=debug ./robocontrol` → startup log shows 2 channels, prescale 121.
 3. Servo tester/scope on ch0/ch1: neutral = 1500 µs ±5 µs at start (also the ESC
    arm window), full stick = 1000/2000 µs ±5 µs.
-4. Steering: full-left→full-right in ~0.1 s, no visible stepping.
-5. Throttle: neutral→full in ~0.4 s.
+4. Steering: full-left→full-right (1000 µs) in ~0.2 s (13 frames), no visible
+   stepping.
+5. Throttle: neutral→full (500 µs) in ~0.4 s (25 frames).
 6. Kill the basestation (or unplug the WFB link): within ~500 ms + one frame the
    outputs snap to 1500 µs and `no RC overrides for 500ms — outputs to neutral`
    is logged exactly once.

@@ -183,6 +183,31 @@ impl Control {
     }
 }
 
+// ── Feel model (test support) ──
+
+/// Nominal interval of the basestation's `RC_CHANNELS_OVERRIDE` stream
+/// (`RC_SEND_INTERVAL = 0.015625 s` → 64 Hz), in microseconds.
+#[cfg(test)]
+pub const FRAME_INTERVAL_US: u32 = 15_625;
+
+/// Frames needed to slew `travel_us` at `max_step_us` per received frame.
+///
+/// [`slew`] clamps at the target, so a partial final step still costs a whole
+/// frame: 500 µs at 80 µs/frame needs `ceil(500/80) = 7` frames, not 6.25.
+#[cfg(test)]
+pub fn frames_to_travel(travel_us: u16, max_step_us: u16) -> u32 {
+    u32::from(travel_us).div_ceil(u32::from(max_step_us))
+}
+
+/// Time to slew `travel_us` at `max_step_us` per frame at the nominal 64 Hz.
+///
+/// This is the arithmetic the shipped `config.toml` comments and DESIGN Step 7
+/// quote; the tests pin the shipped steps to its targets.
+#[cfg(test)]
+pub fn travel_time_us(travel_us: u16, max_step_us: u16) -> u32 {
+    frames_to_travel(travel_us, max_step_us) * FRAME_INTERVAL_US
+}
+
 // ── Unit Tests ──
 
 #[cfg(test)]
@@ -278,6 +303,49 @@ mod tests {
         // current < max_step: (current + max_step) = 110, min(110, target=300) = 110
         let result = slew(10, 300, 100);
         assert_eq!(result, 110);
+    }
+
+    // ── feel (slew) tuning tests ──
+
+    #[test]
+    fn shipped_steps_hit_the_documented_feel_targets() {
+        // Shipped steps: steering 80 µs/frame, throttle 20 µs/frame. One
+        // "sweep" in config.toml / DESIGN Step 7 is a centre→full deflection,
+        // 500 µs with the 1000/1500/2000 µs calibration.
+        let deflection = 500;
+        let (steering_step, throttle_step) = (80, 20);
+
+        assert_eq!(frames_to_travel(deflection, steering_step), 7);
+        assert_eq!(travel_time_us(deflection, steering_step), 109_375); // 109 ms
+        assert_eq!(frames_to_travel(deflection, throttle_step), 25);
+        assert_eq!(travel_time_us(deflection, throttle_step), 390_625); // 391 ms
+
+        // Envelope: steering snappy (~110 ms), throttle smooth (~390 ms) and at
+        // least 3x slower, so a full-stick jump cannot slam the ESC.
+        let (steering, throttle) = (
+            travel_time_us(deflection, steering_step),
+            travel_time_us(deflection, throttle_step),
+        );
+        assert!(
+            (80_000..=140_000).contains(&steering),
+            "steering {steering} us"
+        );
+        assert!(
+            (300_000..=500_000).contains(&throttle),
+            "throttle {throttle} us"
+        );
+        assert!(
+            steering * 3 < throttle,
+            "steering {steering} us vs throttle {throttle} us"
+        );
+    }
+
+    #[test]
+    fn full_travel_times_match_the_documented_lock_to_lock_numbers() {
+        // Extreme→extreme is 1000 µs, and one 1000 µs move needs one fewer
+        // frame than two rounded-up 500 µs sweeps: 12.5 → 13 frames, not 14.
+        assert_eq!(travel_time_us(1000, 80), 203_125);
+        assert_eq!(travel_time_us(1000, 20), 781_250);
     }
 
     // ── Control state tests ──
