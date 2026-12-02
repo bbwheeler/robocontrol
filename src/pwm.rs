@@ -33,14 +33,16 @@ const SCALED_BOUND: i32 = 10_000;
 
 /// Represents a per-channel PWM output value and its associated hardware channel.
 ///
-/// `neutral` carries the channel's configured neutral from `config.toml` so the
-/// failsafe can snap every output to neutral without a config lookup.
+/// The channel's calibrated bounds and its neutral from `config.toml` ride
+/// along so the failsafe and the apply-time guard need no config lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AbsoluteControlOutput {
     pub pwm_channel: u8,
     pub channel: Channel,
     pub value: u16,
     pub neutral: u16,
+    pub min: u16,
+    pub max: u16,
 }
 
 /// Slew-rate-limited PWM step: moves `current` toward `target` by at most `max_step`.
@@ -216,11 +218,15 @@ mod tests {
         value: u16,
         neutral: u16,
     ) -> AbsoluteControlOutput {
+        // The bounds are irrelevant to the failsafe tests: `snap_to_neutral`
+        // writes `neutral` without clamping.
         AbsoluteControlOutput {
             pwm_channel,
             channel,
             value,
             neutral,
+            min: 200,
+            max: 600,
         }
     }
 

@@ -49,15 +49,15 @@ fn main() -> Result<()> {
     log::info!("PCA9685 initialized on {}", dev_path);
 
     // Log configured channels.
-    for ch_block in app.channel_blocks.iter().flatten() {
+    for ch in &app.channels {
         log::debug!(
             "CH{}: min={} max={} neutral={} mavlink_ch={} step={}",
-            ch_block.pwm_channel,
-            ch_block.min,
-            ch_block.max,
-            ch_block.neutral,
-            ch_block.mavlink_channel,
-            ch_block.max_step,
+            ch.pwm_channel,
+            ch.min,
+            ch.max,
+            ch.neutral,
+            ch.mavlink_channel,
+            ch.max_step,
         );
     }
 
@@ -66,19 +66,21 @@ fn main() -> Result<()> {
     // written neutral pulse until the first MAVLink command overwrites it,
     // covering the ~1–2 s neutral window most ESCs need to arm.
     let mut active_outputs: Vec<pwm::AbsoluteControlOutput> = Vec::new();
-    for ch_block in app.channel_blocks.iter().flatten() {
-        let channel = match to_pca_channel(ch_block.pwm_channel) {
+    for ch in &app.channels {
+        let channel = match to_pca_channel(ch.pwm_channel) {
             Some(ch) => ch,
-            None => bail!("pwm_channel {} is out of range (valid 0..=15)", ch_block.pwm_channel),
+            None => bail!("pwm_channel {} is out of range (valid 0..=15)", ch.pwm_channel),
         };
         active_outputs.push(pwm::AbsoluteControlOutput {
-            pwm_channel: ch_block.pwm_channel,
+            pwm_channel: ch.pwm_channel,
             channel,
-            value: ch_block.neutral,
-            neutral: ch_block.neutral,
+            value: ch.neutral,
+            neutral: ch.neutral,
+            min: ch.min,
+            max: ch.max,
         });
     }
-    apply_all(&mut pwm_dev, &app, &active_outputs).context("apply startup neutral outputs")?;
+    apply_all(&mut pwm_dev, &active_outputs).context("apply startup neutral outputs")?;
 
     let mut last_rc_time = Instant::now();
     let mut failsafe = false;
@@ -129,7 +131,7 @@ fn main() -> Result<()> {
                         "Watchdog timeout ({}ms) going neutral",
                         WATCHDOG.as_millis()
                     );
-                    send_neutral(&mut pwm_dev, &app, &mut active_outputs)?;
+                    send_neutral(&mut pwm_dev, &mut active_outputs)?;
                     failsafe = true;
                 }
             }
@@ -148,46 +150,46 @@ fn process_raw_channels(
     active_outputs: &mut Vec<pwm::AbsoluteControlOutput>,
     raw_values: &[u16],
 ) -> Result<()> {
-    for ch_block in app.channel_blocks.iter().flatten() {
-        let mav_ch = (ch_block.mavlink_channel - 1) as usize;
+    for ch in &app.channels {
+        let mav_ch = (ch.mavlink_channel - 1) as usize;
         if mav_ch >= raw_values.len() {
             continue;
         }
         let raw_val = raw_values[mav_ch];
 
         // Translate raw MAVLink pulse width to calibrated PWM duty count.
-        let duty = pwm::mavlink_raw_to_pwm(
-            raw_val, ch_block.min, ch_block.max, ch_block.neutral,
-        );
+        let duty = pwm::mavlink_raw_to_pwm(raw_val, ch.min, ch.max, ch.neutral);
 
         // Reuse the `Channel` cached on the previous `AbsoluteControlOutput`
         // (populated at startup) and update `value` in place. `to_pca_channel`
         // is only the defensive fallback for a channel that was never
         // pre-populated (unreachable in practice).
-        match active_outputs.iter().position(|o| o.pwm_channel == ch_block.pwm_channel) {
+        match active_outputs.iter().position(|o| o.pwm_channel == ch.pwm_channel) {
             Some(pos) => {
                 let prev_value = active_outputs[pos].value;
                 let new_value = if prev_value == duty {
                     duty
                 } else {
-                    pwm::slew(prev_value, duty, ch_block.max_step)
+                    pwm::slew(prev_value, duty, ch.max_step)
                 };
                 active_outputs[pos].value = new_value;
             }
             None => {
-                let channel = to_pca_channel(ch_block.pwm_channel)
-                    .with_context(|| format!("pwm_channel {} is out of range (valid 0..=15)", ch_block.pwm_channel))?;
+                let channel = to_pca_channel(ch.pwm_channel)
+                    .with_context(|| format!("pwm_channel {} is out of range (valid 0..=15)", ch.pwm_channel))?;
                 active_outputs.push(pwm::AbsoluteControlOutput {
-                    pwm_channel: ch_block.pwm_channel,
+                    pwm_channel: ch.pwm_channel,
                     channel,
                     value: duty,
-                    neutral: ch_block.neutral,
+                    neutral: ch.neutral,
+                    min: ch.min,
+                    max: ch.max,
                 });
             }
         }
     }
 
-    apply_all(pwm_dev, app, active_outputs).context("apply PWM outputs")
+    apply_all(pwm_dev, active_outputs).context("apply PWM outputs")
 }
 
 /// Open and initialize a PCA9685 device on the given I2C bus.
@@ -279,20 +281,15 @@ fn rc_channels(msg: &MavMessage) -> Option<[u16; 8]> {
 
 /// Write all active outputs to the PCA9685 hardware.
 ///
-/// Every value is validated against its channel's calibrated `[min, max]`
-/// bounds *before* it is written (code review item #16). An out-of-range
-/// value is clamped into range and a warning is logged, instead of being
-/// silently accepted by the chip's register clamping — which would hide the
-/// underlying bug (e.g. a config typo with swapped min/max, or a computed
-/// value that escaped the scaling helpers).
-fn apply_all(pwm_dev: &mut Pca9685<I2cdev>, app: &AppConfig, outputs: &[pwm::AbsoluteControlOutput]) -> Result<()> {
+/// Every value is validated against the bounds the output carries from
+/// `config.toml` *before* it is written (code review item #16). An
+/// out-of-range value is clamped into range and a warning is logged, instead
+/// of being silently accepted by the chip's register clamping — which would
+/// hide the underlying bug (e.g. a config typo with swapped min/max, or a
+/// computed value that escaped the scaling helpers).
+fn apply_all(pwm_dev: &mut Pca9685<I2cdev>, outputs: &[pwm::AbsoluteControlOutput]) -> Result<()> {
     for output in outputs {
-        let value = match app.channel_bounds(output.pwm_channel) {
-            Some((min, max)) => guard_pwm_value(output.pwm_channel, output.value, min, max),
-            // No bounds are known for this channel (shouldn't happen, as
-            // outputs are only built from configured channels) — pass through.
-            None => output.value,
-        };
+        let value = guard_pwm_value(output.pwm_channel, output.value, output.min, output.max);
         pwm_dev
             .set_channel_on_off(output.channel, 0, value)
             .with_context(|| format!("PCA9685 set_channel_on_off on channel {:?}", output.channel))?;
@@ -311,11 +308,10 @@ fn apply_all(pwm_dev: &mut Pca9685<I2cdev>, app: &AppConfig, outputs: &[pwm::Abs
 /// disconnect relies on the ESC's own watchdog/failsafe behavior.
 fn send_neutral(
     pwm_dev: &mut Pca9685<I2cdev>,
-    app: &AppConfig,
     active_outputs: &mut [pwm::AbsoluteControlOutput],
 ) -> Result<()> {
     pwm::snap_to_neutral(active_outputs);
-    apply_all(pwm_dev, app, active_outputs).context("apply watchdog PWM outputs")
+    apply_all(pwm_dev, active_outputs).context("apply watchdog PWM outputs")
 }
 
 /// Convert the config's raw PWM channel number (0–15) into the pca9685 Channel enum.

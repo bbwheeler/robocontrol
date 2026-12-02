@@ -1,46 +1,59 @@
 //! Configuration loading and validation for RoboControl.
 //!
+//! Every value that drives hardware is range-checked here, before the I2C bus
+//! or the UDP socket is opened: a bad `config.toml` must fail at startup with
+//! a message naming the offending field, never half-way through the control
+//! loop. Unknown keys are hard errors (`deny_unknown_fields`) so a stale or
+//! misspelled key cannot be ignored silently.
 
 use anyhow::{bail, Result};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::ops::RangeInclusive;
+
+/// PCA9685 outputs are 12-bit: on/off counts run `0..=4095`.
+const PCA9685_MAX_COUNT: u16 = 4095;
+
+/// Number of PWM channels on a PCA9685 (0–15).
+const PWM_CHANNEL_COUNT: u8 = 16;
+
+/// `RC_CHANNELS_OVERRIDE` base channels 1–8. The extension channels
+/// (chan9..chan18) are outside this crate's contract (DESIGN D3).
+const MAVLINK_CHANNELS: RangeInclusive<u8> = 1..=8;
+
+/// 7-bit I2C address space.
+const I2C_MAX_ADDRESS: u8 = 0x7F;
 
 #[derive(Debug, Clone)]
 pub struct ConfigStatic {
     pub i2c: I2cConfig,
     pub pwm: PwmConfig,
     pub mav: MavlinkConfig,
-    pub controls: Controls,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct I2cConfig {
     pub address: u8,
     pub path: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PwmConfig {
     pub prescale: u8,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MavlinkConfig {
     pub port: u16,
 }
 
+/// One `[[channel]]` entry: a PWM output and the MAVLink channel driving it.
 #[derive(Debug, Clone, Deserialize)]
-pub struct RawChannelConfig {
-    pub pwm_channel: u8,
-    pub min: u16,
-    pub max: u16,
-    pub neutral: u16,
-    pub mavlink_channel: u8,
-    pub max_step: u16,
-}
-
-#[derive(Debug, Clone)]
-pub struct ChannelConfigBlock {
+#[serde(deny_unknown_fields)]
+pub struct ChannelConfig {
     pub pwm_channel: u8,
     pub min: u16,
     pub max: u16,
@@ -52,138 +65,103 @@ pub struct ChannelConfigBlock {
 #[derive(Debug)]
 pub struct AppConfig {
     pub static_config: ConfigStatic,
-    pub channel_blocks: [Option<ChannelConfigBlock>; 16],
-    pub mavlink_to_index: HashMap<u8, usize>,
-}
-
-impl AppConfig {
-    /// Returns the total number of configured (non-None) channel entries.
-    pub fn channel_count(&self) -> usize {
-        self.channel_blocks.iter().filter(|c| c.is_some()).count()
-    }
-
-    /// Returns the `(min, max)` pulse-width bounds for a PWM channel index,
-    /// or `None` if no channel is configured at that index.
-    ///
-    /// Used by the apply-time guard (code review item #16) to validate that a
-    /// PWM value is within the channel's calibrated range before it is written
-    /// to the hardware.
-    pub fn channel_bounds(&self, channel: u8) -> Option<(u16, u16)> {
-        self.channel_blocks[channel as usize]
-            .as_ref()
-            .map(|b| (b.min, b.max))
-    }
-}
-
-/// Optional control-channel designations (0–15 indices into `[[channel]]`).
-///
-/// Fields are `Option<i64>` with `#[serde(default)]` so a missing `[controls]`
-/// table (or missing key) deserializes to `None` rather than a hard error.
-/// `i64` is used because the `config` crate surfaces integers as `i64` and a
-/// `u8` default of `0` would be indistinguishable from a real channel-0 value.
-#[derive(Debug, Default, Clone, Deserialize)]
-struct Controls {
-    #[serde(default)]
-    steering: Option<i64>,
-    #[serde(default)]
-    throttle: Option<i64>,
+    /// Validated channel entries in config order (unique `pwm_channel`).
+    pub channels: Vec<ChannelConfig>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawConfig {
     i2c: I2cConfig,
     pwm: PwmConfig,
     mav: MavlinkConfig,
-    channel: Vec<RawChannelConfig>,
-    #[serde(default)]
-    controls: Controls,
+    channel: Vec<ChannelConfig>,
 }
 
-fn build(raw: RawConfig) -> Result<AppConfig> {
-    let mut blocks: [Option<ChannelConfigBlock>; 16] = std::array::from_fn(|_| None);
-    let mut seen_pwm: HashSet<u8> = HashSet::new();
-    let mut mavlink_to_index: HashMap<u8, usize> = HashMap::new();
+impl AppConfig {
+    /// Validate a deserialized document and wrap it into the runtime config.
+    fn from_raw(raw: RawConfig) -> Result<Self> {
+        validate(&raw)?;
+        Ok(Self {
+            static_config: ConfigStatic {
+                i2c: raw.i2c,
+                pwm: raw.pwm,
+                mav: raw.mav,
+            },
+            channels: raw.channel,
+        })
+    }
+}
 
-    for (i, raw_ch) in raw.channel.iter().enumerate() {
-        let ch_id = raw_ch.pwm_channel;
-
-        // Validate the PWM channel number at config load time (code review
-        // item #19): the PCA9685 exposes channels 0–15 only, and an
-        // out-of-range value would otherwise index into `blocks` below and
-        // panic with an opaque "index out of bounds" that does not name the
-        // offending field or config entry.
-        if ch_id >= 16 {
-            bail!(
-                "Channel entry {} (index {}): pwm_channel {} is out of range (valid 0..=15)",
-                ch_id,
-                i,
-                ch_id,
-            );
-        }
-
-        // Validate pulse-width bounds: neutral must sit inside [min, max].
-        if raw_ch.min > raw_ch.neutral {
-            bail!(
-                "Channel {}: min ({}) > neutral ({}) — neutral must be >= min",
-                ch_id,
-                raw_ch.min,
-                raw_ch.neutral,
-            );
-        }
-        if raw_ch.neutral > raw_ch.max {
-            bail!(
-                "Channel {}: neutral ({}) > max ({}) — neutral must be <= max",
-                ch_id,
-                raw_ch.neutral,
-                raw_ch.max,
-            );
-        }
-        if raw_ch.min > raw_ch.max {
-            bail!(
-                "Channel {}: min ({}) > max ({}) — invalid configuration",
-                ch_id,
-                raw_ch.min,
-                raw_ch.max,
-            );
-        }
-
-        if !seen_pwm.insert(ch_id) {
-            bail!(
-                "Duplicate pwm_channel {} at index {}: each PWM port may be assigned once",
-                ch_id,
-                i,
-            );
-        }
-        if let Some(existing) = mavlink_to_index.get(&raw_ch.mavlink_channel) {
-            bail!(
-                "Duplicate mavlink_channel {} on entry {}: also set at index {}",
-                raw_ch.mavlink_channel,
-                i,
-                existing,
-            );
-        }
-
-        blocks[ch_id as usize] = Some(ChannelConfigBlock {
-            pwm_channel: ch_id,
-            min: raw_ch.min,
-            max: raw_ch.max,
-            neutral: raw_ch.neutral,
-            mavlink_channel: raw_ch.mavlink_channel,
-            max_step: raw_ch.max_step,
-        });
-        mavlink_to_index.insert(raw_ch.mavlink_channel, i);
+/// Reject every configuration the control loop or the PCA9685 cannot honour.
+///
+/// Errors name the field, the value and the entry index, so a bad
+/// `config.toml` is fixable without reading the source.
+fn validate(raw: &RawConfig) -> Result<()> {
+    if raw.i2c.address > I2C_MAX_ADDRESS {
+        bail!(
+            "i2c.address 0x{:02x} is out of range (valid 0x00..=0x7f)",
+            raw.i2c.address,
+        );
+    }
+    if raw.mav.port == 0 {
+        bail!("mav.port 0 is not a valid UDP port");
+    }
+    if raw.channel.is_empty() {
+        bail!("no [[channel]] entries configured — nothing to drive");
     }
 
-    Ok(AppConfig {
-        static_config: ConfigStatic {
-            i2c: raw.i2c,
-            pwm: raw.pwm,
-            mav: raw.mav,
-            controls: raw.controls,
-        },
-        channel_blocks: blocks,
-        mavlink_to_index,
-    })
+    let mut seen_pwm: HashSet<u8> = HashSet::new();
+    let mut seen_mav: HashSet<u8> = HashSet::new();
+
+    for (i, ch) in raw.channel.iter().enumerate() {
+        // The PCA9685 exposes channels 0–15 only.
+        if ch.pwm_channel >= PWM_CHANNEL_COUNT {
+            bail!(
+                "channel[{i}]: pwm_channel {} is out of range (valid 0..=15)",
+                ch.pwm_channel,
+            );
+        }
+        if !MAVLINK_CHANNELS.contains(&ch.mavlink_channel) {
+            bail!(
+                "channel[{i}]: mavlink_channel {} is out of range (valid 1..=8)",
+                ch.mavlink_channel,
+            );
+        }
+        // Counts above 4095 make the driver return an error mid-run, which
+        // aborts `main` while the chip keeps emitting the last pulse.
+        for (field, value) in [("min", ch.min), ("neutral", ch.neutral), ("max", ch.max)] {
+            if value > PCA9685_MAX_COUNT {
+                bail!("channel[{i}]: {field} {value} exceeds the PCA9685 range (max 4095)");
+            }
+        }
+        if !(ch.min <= ch.neutral && ch.neutral <= ch.max) {
+            bail!(
+                "channel[{i}]: pulse widths must satisfy min <= neutral <= max, \
+                 got min={} neutral={} max={}",
+                ch.min,
+                ch.neutral,
+                ch.max,
+            );
+        }
+        if ch.max_step == 0 {
+            bail!("channel[{i}]: max_step must be at least 1");
+        }
+        if !seen_pwm.insert(ch.pwm_channel) {
+            bail!(
+                "channel[{i}]: duplicate pwm_channel {} — each PWM port may be assigned once",
+                ch.pwm_channel,
+            );
+        }
+        if !seen_mav.insert(ch.mavlink_channel) {
+            bail!(
+                "channel[{i}]: duplicate mavlink_channel {} — each MAVLink channel may be assigned once",
+                ch.mavlink_channel,
+            );
+        }
+    }
+
+    Ok(())
 }
 
 /// Load and validate configuration from `config.toml` + environment variables.
@@ -196,14 +174,296 @@ pub fn load() -> Result<AppConfig> {
         .build()?
         .try_deserialize()?;
 
-    let result = build(raw)?;
+    let result = AppConfig::from_raw(raw)?;
 
     log::info!(
         "Config loaded: {} active channels, I2C path={}, port={}",
-        result.channel_count(),
+        result.channels.len(),
         result.static_config.i2c.path,
         result.static_config.mav.port,
     );
 
     Ok(result)
+}
+
+// ── Unit Tests ──
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deserialize and validate a TOML document the way [`load`] does, minus
+    /// the filesystem and the environment.
+    fn from_toml_str(text: &str) -> Result<AppConfig> {
+        let raw: RawConfig = config::Config::builder()
+            .add_source(config::File::from_str(text, config::FileFormat::Toml))
+            .build()?
+            .try_deserialize()?;
+        AppConfig::from_raw(raw)
+    }
+
+    /// A `[[channel]]` entry for tests, defaulting to the shipped values.
+    struct Ch {
+        pwm_channel: u8,
+        mavlink_channel: u8,
+        min: u16,
+        neutral: u16,
+        max: u16,
+        max_step: u16,
+    }
+
+    impl Default for Ch {
+        fn default() -> Self {
+            Self {
+                pwm_channel: 0,
+                mavlink_channel: 1,
+                min: 250,
+                neutral: 400,
+                max: 550,
+                max_step: 25,
+            }
+        }
+    }
+
+    impl Ch {
+        fn toml(&self) -> String {
+            format!(
+                "[[channel]]\npwm_channel = {}\nmin = {}\nmax = {}\nneutral = {}\n\
+                 mavlink_channel = {}\nmax_step = {}\n",
+                self.pwm_channel,
+                self.min,
+                self.max,
+                self.neutral,
+                self.mavlink_channel,
+                self.max_step,
+            )
+        }
+    }
+
+    /// A complete document around the given raw `[[channel]]` section.
+    fn doc_with(channels: &str) -> String {
+        format!(
+            "[i2c]\naddress = 0x40\npath = \"/dev/i2c-1\"\n\n\
+             [pwm]\nprescale = 110\n\n\
+             [mav]\nport = 14550\n\n{channels}"
+        )
+    }
+
+    /// A complete document around the given channel entries.
+    fn doc(channels: &[Ch]) -> String {
+        let section: String = channels.iter().map(Ch::toml).collect();
+        doc_with(&section)
+    }
+
+    #[track_caller]
+    fn assert_rejected(toml: &str, needle: &str) {
+        let err = from_toml_str(toml).expect_err("config must be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(needle),
+            "error should mention {needle:?}, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn shipped_config_is_valid() {
+        let cfg = from_toml_str(include_str!("../config.toml")).expect("shipped config is valid");
+
+        assert_eq!(cfg.static_config.i2c.address, 0x40);
+        assert_eq!(cfg.static_config.i2c.path, "/dev/i2c-1");
+        assert_eq!(cfg.static_config.pwm.prescale, 110);
+        assert_eq!(cfg.static_config.mav.port, 14550);
+
+        let channels: Vec<(u8, u8, u16, u16, u16, u16)> = cfg
+            .channels
+            .iter()
+            .map(|c| {
+                (
+                    c.pwm_channel,
+                    c.mavlink_channel,
+                    c.min,
+                    c.neutral,
+                    c.max,
+                    c.max_step,
+                )
+            })
+            .collect();
+        assert_eq!(
+            channels,
+            vec![(0, 1, 250, 400, 550, 25), (1, 3, 200, 400, 600, 10)]
+        );
+    }
+
+    #[test]
+    fn valid_asymmetric_calibration_is_accepted() {
+        // min/neutral/max need not be symmetric around neutral.
+        let cfg = from_toml_str(&doc(&[
+            Ch {
+                min: 300,
+                neutral: 500,
+                max: 1000,
+                ..Default::default()
+            },
+            Ch {
+                pwm_channel: 1,
+                mavlink_channel: 3,
+                ..Default::default()
+            },
+        ]))
+        .expect("asymmetric bounds are valid");
+
+        assert_eq!(cfg.channels.len(), 2);
+        assert_eq!(cfg.channels[0].neutral, 500);
+    }
+
+    #[test]
+    fn mavlink_channel_zero_is_rejected() {
+        // 0 underflows `mavlink_channel - 1` in the control loop (P6).
+        let toml = doc(&[Ch {
+            mavlink_channel: 0,
+            ..Default::default()
+        }]);
+        assert_rejected(&toml, "mavlink_channel 0 is out of range");
+    }
+
+    #[test]
+    fn mavlink_channel_nine_is_rejected() {
+        // chan9..chan18 are not part of the contract, so > 8 would be ignored
+        // silently (P6).
+        let toml = doc(&[Ch {
+            mavlink_channel: 9,
+            ..Default::default()
+        }]);
+        assert_rejected(&toml, "mavlink_channel 9 is out of range");
+    }
+
+    #[test]
+    fn pwm_channel_sixteen_is_rejected() {
+        let toml = doc(&[Ch {
+            pwm_channel: 16,
+            ..Default::default()
+        }]);
+        assert_rejected(&toml, "pwm_channel 16 is out of range");
+    }
+
+    #[test]
+    fn bound_above_pca9685_range_is_rejected() {
+        // The driver returns InvalidInputData for counts > 4095, which used to
+        // exit `main` while the chip kept emitting the last pulse (P7).
+        let over = |min, neutral, max| {
+            doc(&[Ch {
+                min,
+                neutral,
+                max,
+                ..Default::default()
+            }])
+        };
+        assert_rejected(
+            &over(4096, 4096, 4096),
+            "min 4096 exceeds the PCA9685 range",
+        );
+        assert_rejected(
+            &over(250, 4096, 4096),
+            "neutral 4096 exceeds the PCA9685 range",
+        );
+        assert_rejected(&over(250, 400, 4096), "max 4096 exceeds the PCA9685 range");
+    }
+
+    #[test]
+    fn min_above_neutral_is_rejected() {
+        let toml = doc(&[Ch {
+            min: 450,
+            ..Default::default()
+        }]);
+        assert_rejected(&toml, "min <= neutral <= max");
+    }
+
+    #[test]
+    fn neutral_above_max_is_rejected() {
+        let toml = doc(&[Ch {
+            neutral: 600,
+            ..Default::default()
+        }]);
+        assert_rejected(&toml, "min <= neutral <= max");
+    }
+
+    #[test]
+    fn min_above_max_is_rejected() {
+        let toml = doc(&[Ch {
+            min: 600,
+            ..Default::default()
+        }]);
+        assert_rejected(&toml, "min <= neutral <= max");
+    }
+
+    #[test]
+    fn zero_max_step_is_rejected() {
+        // A zero step can never reach the target (Step 7 tightens the range).
+        let toml = doc(&[Ch {
+            max_step: 0,
+            ..Default::default()
+        }]);
+        assert_rejected(&toml, "max_step must be at least 1");
+    }
+
+    #[test]
+    fn duplicate_pwm_channel_is_rejected() {
+        let toml = doc(&[
+            Ch::default(),
+            Ch {
+                mavlink_channel: 3,
+                ..Default::default()
+            },
+        ]);
+        assert_rejected(&toml, "duplicate pwm_channel 0");
+    }
+
+    #[test]
+    fn duplicate_mavlink_channel_is_rejected() {
+        let toml = doc(&[
+            Ch::default(),
+            Ch {
+                pwm_channel: 1,
+                ..Default::default()
+            },
+        ]);
+        assert_rejected(&toml, "duplicate mavlink_channel 1");
+    }
+
+    #[test]
+    fn empty_channel_list_is_rejected() {
+        // Missing key (serde's own error) and present-but-empty (our check).
+        assert_rejected(&doc_with(""), "channel");
+        // `channel = []` is a top-level key, so it must precede the tables.
+        assert_rejected(&format!("channel = []\n{}", doc_with("")), "no [[channel]]");
+    }
+
+    #[test]
+    fn i2c_address_out_of_range_is_rejected() {
+        let toml = doc(&[Ch::default()]).replace("address = 0x40", "address = 0x80");
+        assert_rejected(&toml, "i2c.address 0x80 is out of range");
+    }
+
+    #[test]
+    fn zero_mav_port_is_rejected() {
+        let toml = doc(&[Ch::default()]).replace("port = 14550", "port = 0");
+        assert_rejected(&toml, "mav.port 0");
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        // Stale keys must not pass silently: `[controls]` was removed in
+        // Step 3, and a `max_step` typo would otherwise leave the default 0.
+        let with_controls = format!(
+            "[controls]\nsteering = 0\nthrottle = 1\n\n{}",
+            doc(&[Ch::default()])
+        );
+        assert_rejected(&with_controls, "controls");
+
+        let with_prescale_typo = doc(&[Ch::default()]).replace("prescale = 110", "prescale_ = 110");
+        assert_rejected(&with_prescale_typo, "prescale");
+
+        let with_channel_typo = doc(&[Ch::default()]).replace("max_step = 25", "max_step_us = 25");
+        assert_rejected(&with_channel_typo, "max_step_us");
+    }
 }
