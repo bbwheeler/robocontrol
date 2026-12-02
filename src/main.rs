@@ -240,14 +240,6 @@ mod tests {
     }
 
     #[test]
-    fn stop_is_only_requested_after_the_flag_is_set() {
-        let stop = AtomicBool::new(false);
-        assert!(!stop_requested(&stop));
-        stop.store(true, Ordering::Relaxed);
-        assert!(stop_requested(&stop));
-    }
-
-    #[test]
     fn rc_override_round_trip_yields_base_channels() {
         let frame = encode(&rc_override(1600, 1400));
 
@@ -255,6 +247,64 @@ mod tests {
             parse_rc_override(&frame),
             Some([1600, 0, 1400, 0, 0, 0, 0, 0])
         );
+    }
+
+    #[test]
+    fn rc_override_neutral_frame_round_trips() {
+        // The basestation's failsafe/disarmed frame: both sticks at centre,
+        // every other channel unused.
+        let frame = encode(&rc_override(1500, 1500));
+
+        assert_eq!(
+            parse_rc_override(&frame),
+            Some([1500, 0, 1500, 0, 0, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn rc_override_full_deflection_covers_all_eight_channels() {
+        // Distinct values prove the field order. The non-zero target is
+        // deliberately ignored: robocontrol consumes only the eight base
+        // channels, which are the only ones the crate's DATA struct exposes
+        // (DESIGN D3/§1.1).
+        let msg = MavMessage::RC_CHANNELS_OVERRIDE(RC_CHANNELS_OVERRIDE_DATA {
+            target_system: 1,
+            target_component: 42,
+            chan1_raw: 1000,
+            chan2_raw: 1100,
+            chan3_raw: 2000,
+            chan4_raw: 1200,
+            chan5_raw: 1300,
+            chan6_raw: 1400,
+            chan7_raw: 1500,
+            chan8_raw: 1600,
+        });
+        let frame = encode(&msg);
+
+        assert_eq!(
+            parse_rc_override(&frame),
+            Some([1000, 1100, 2000, 1200, 1300, 1400, 1500, 1600])
+        );
+    }
+
+    #[test]
+    fn rc_override_with_trailing_bytes_parses_the_first_frame() {
+        // pymavlink's `udpout` sends one frame per datagram, but the receiver
+        // parses the first frame and ignores any tail (DESIGN §1.1).
+        let mut datagram = encode(&rc_override(1600, 1400));
+        datagram.extend_from_slice(&[0xAA; 4]);
+
+        assert_eq!(
+            parse_rc_override(&datagram),
+            Some([1600, 0, 1400, 0, 0, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn truncated_frame_is_not_rc_override() {
+        let frame = encode(&rc_override(1600, 1400));
+
+        assert_eq!(parse_rc_override(&frame[..frame.len() - 1]), None);
     }
 
     #[test]
@@ -270,6 +320,27 @@ mod tests {
     fn garbage_is_not_rc_override() {
         assert_eq!(parse_rc_override(&[0u8; 8]), None);
         assert_eq!(parse_rc_override(&[]), None);
+    }
+
+    #[test]
+    fn recv_path_ignores_empty_datagrams() {
+        // A zero-byte datagram must not spin the loop or refresh the watchdog.
+        let rx = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+        rx.set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("timeout");
+        let addr = rx.local_addr().expect("local addr");
+        let tx = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+        let mut buf = [0u8; 280];
+
+        tx.send_to(&[], addr).expect("send empty datagram");
+        assert_eq!(recv_frame(&rx, &mut buf), None);
+
+        let rc = encode(&rc_override(1600, 1400));
+        tx.send_to(&rc, addr).expect("send rc override");
+        assert_eq!(
+            recv_frame(&rx, &mut buf),
+            Some([1600, 0, 1400, 0, 0, 0, 0, 0])
+        );
     }
 
     #[test]

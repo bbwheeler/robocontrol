@@ -411,6 +411,65 @@ mod tests {
     }
 
     #[test]
+    fn boundary_values_are_accepted() {
+        // Slowest legal frequency (24 Hz → prescale 253), widest legal pulses,
+        // last PWM channel and last MAVLink channel: every range endpoint at
+        // once, so an off-by-one in any check fails here.
+        let slowest = from_toml_str(
+            &doc(&[Ch {
+                pwm_channel: 15,
+                mavlink_channel: 8,
+                min_us: 500,
+                neutral_us: 500,
+                max_us: 2500,
+                max_step_us: 1,
+            }])
+            .replace("frequency_hz = 50", "frequency_hz = 24")
+            .replace("address = 0x40", "address = 0x00")
+            .replace("port = 14550", "port = 1"),
+        )
+        .expect("range endpoints are valid");
+        assert_eq!(pwm::prescale_for_hz(24), 253);
+        assert_eq!(pwm::period_us(253), 41_615);
+        assert_eq!(slowest.channels[0].max_us, 2500);
+
+        // Fastest legal frequency (1526 Hz → prescale 3) only permits pulses up
+        // to its 655 µs period, so max_us is the largest legal value here.
+        let fastest = from_toml_str(
+            &doc(&[Ch {
+                min_us: 500,
+                neutral_us: 500,
+                max_us: 655,
+                ..Default::default()
+            }])
+            .replace("frequency_hz = 50", "frequency_hz = 1526"),
+        )
+        .expect("the fastest legal frequency is valid");
+        assert_eq!(
+            pwm::prescale_for_hz(fastest.static_config.pwm.frequency_hz),
+            3
+        );
+        assert_eq!(pwm::period_us(3), 655);
+    }
+
+    #[test]
+    fn pulse_equal_to_the_period_is_accepted() {
+        // Validation rejects `max_us` *above* one period, not equal to it: at
+        // 400 Hz the period is 2457 µs and a full-cycle pulse is still one
+        // cycle, not a wrap into the next.
+        let cfg = from_toml_str(
+            &doc(&[Ch {
+                max_us: 2457,
+                ..Default::default()
+            }])
+            .replace("frequency_hz = 50", "frequency_hz = 400"),
+        )
+        .expect("a full-period pulse is accepted");
+
+        assert_eq!(cfg.channels[0].max_us, 2457);
+    }
+
+    #[test]
     fn mavlink_channel_zero_is_rejected() {
         // 0 underflows `mavlink_channel - 1` in the control loop (P6).
         let toml = doc(&[Ch {

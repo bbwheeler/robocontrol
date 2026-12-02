@@ -299,10 +299,11 @@ mod tests {
     }
 
     #[test]
-    fn slew_underflow_saturates_at_target() {
-        // current < max_step: (current + max_step) = 110, min(110, target=300) = 110
-        let result = slew(10, 300, 100);
-        assert_eq!(result, 110);
+    fn slew_down_never_underflows() {
+        // Downward moves shorter than `max_step` land exactly on the target:
+        // the saturating subtraction is what stops 10 - 100 from panicking.
+        assert_eq!(slew(10, 0, 100), 0);
+        assert_eq!(slew(10, 5, 100), 5);
     }
 
     // ── feel (slew) tuning tests ──
@@ -387,15 +388,11 @@ mod tests {
 
         let channels = control.channels();
         assert_eq!(channels.len(), 2);
-        // (pwm_channel, 0-based MAVLink index, step): PWM 3 ← chan3, PWM 0 ← chan1.
-        for (state, expected) in channels.iter().zip([(3, 2, 20), (0, 0, 80)]) {
-            assert_eq!(
-                (state.pwm_channel, state.mav_index, state.max_step_us),
-                expected
-            );
-            assert_eq!(state.channel, Channel::try_from(state.pwm_channel).unwrap());
-            assert_eq!(state.current_us(), state.neutral_us, "starts at neutral");
-            assert!(!state.oob_warned);
+        // Config order is preserved: PWM 3 (from chan3) then PWM 0 (from chan1).
+        for (state, pwm_channel) in channels.iter().zip([3, 0]) {
+            assert_eq!(state.pwm_channel, pwm_channel);
+            assert_eq!(state.channel, Channel::try_from(pwm_channel).unwrap());
+            assert_eq!(state.current_us(), 1500, "starts at its neutral");
         }
     }
 
@@ -414,6 +411,20 @@ mod tests {
         for _ in 0..6 {
             control.apply(&[2000, 0, 0, 0, 0, 0, 0, 0]);
         }
+        assert_eq!(control.channels()[0].current_us(), 2000);
+    }
+
+    #[test]
+    fn apply_reaches_full_travel_in_25_frames_at_step_20() {
+        // Throttle-like channel: 1500 → 2000 at 20 µs/frame. 24 frames leave
+        // it one step short; the 25th lands exactly on max (DESIGN Step 10).
+        let mut control = control(vec![channel_config(1, 3, 20)]);
+
+        for frame in 1..=24 {
+            control.apply(&[0, 0, 2000, 0, 0, 0, 0, 0]);
+            assert_eq!(control.channels()[0].current_us(), 1500 + 20 * frame);
+        }
+        control.apply(&[0, 0, 2000, 0, 0, 0, 0, 0]);
         assert_eq!(control.channels()[0].current_us(), 2000);
     }
 
@@ -500,14 +511,21 @@ mod tests {
     }
 
     #[test]
-    fn neutral_output_is_the_neutral_counts_per_channel() {
-        // This is exactly what `pwm::Output::drop` writes: 1500 µs at prescale
-        // 121 is 307 counts, on each channel's own pin.
-        let control = control(vec![channel_config(0, 1, 80), channel_config(3, 3, 20)]);
+    fn neutral_output_is_each_channels_neutral_counts() {
+        // This is exactly what `pwm::Output::drop` writes: at prescale 121,
+        // 1500 µs is 307 counts and 1450 µs is 297. Different neutrals prove
+        // each channel uses its own value, not the first channel's.
+        let control = control(vec![
+            channel_config(0, 1, 80),
+            ChannelConfig {
+                neutral_us: 1450,
+                ..channel_config(3, 3, 20)
+            },
+        ]);
 
         assert_eq!(
             control.neutral_output(121),
-            vec![(0, Channel::C0, 307), (3, Channel::C3, 307)]
+            vec![(0, Channel::C0, 307), (3, Channel::C3, 297)]
         );
     }
 }

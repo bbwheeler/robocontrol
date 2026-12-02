@@ -181,10 +181,24 @@ mod tests {
 
     #[test]
     fn counts_saturate_at_4095() {
-        // A pulse longer than one period is a config error (rejected at load),
-        // but the conversion must stay total: 4095 is the 12-bit maximum.
+        // A full period is already 4096 counts (the 12-bit register only holds
+        // 0..=4095), and the conversion must stay total for longer pulses even
+        // though config validation rejects them.
+        assert_eq!(counts_for_us(19_988, 121), 4095, "a whole period saturates");
         assert_eq!(counts_for_us(20_000, 121), 4095);
         assert_eq!(counts_for_us(u16::MAX, 121), 4095);
+    }
+
+    #[test]
+    fn counts_start_at_zero_and_round_to_nearest() {
+        // 4.88 µs per count at prescale 121: 2 µs is 0.41 counts → 0, 3 µs is
+        // 0.61 counts → 1. Truncating instead of rounding would give 0 for
+        // 3 µs, so this pins the rounding.
+        assert_eq!(counts_for_us(0, 121), 0);
+        assert_eq!(counts_for_us(2, 121), 0);
+        assert_eq!(counts_for_us(3, 121), 1);
+        assert_eq!(counts_for_us(49, 121), 10);
+        assert_eq!(counts_for_us(52, 121), 11);
     }
 
     #[test]

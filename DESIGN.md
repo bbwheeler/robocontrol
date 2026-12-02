@@ -711,7 +711,7 @@ Measured: `Cargo.lock` 147 → 95 packages, cross release binary 3.77 MB → 2.6
 
 ---
 
-### Step 10 — Test suite (hardware-free, fast)
+### Step 10 — Test suite (hardware-free, fast) — done
 
 **Goal:** every pure decision has a test; no test touches `/dev/i2c*`.
 
