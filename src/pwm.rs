@@ -73,11 +73,6 @@ pub fn snap_to_neutral(outputs: &mut [AbsoluteControlOutput]) {
     }
 }
 
-/// Clamp a PWM value into the channel's `[cfg.min, cfg.max]` range.
-pub fn clamp_to_channel(value: i32, min: u16, max: u16) -> u16 {
-    (value.clamp(min as i32, max as i32)) as u16
-}
-
 /// Apply-time guard (code review item #16): keep a PWM value within a
 /// channel's `[min, max]` bounds before it is written to the PCA9685.
 ///
@@ -275,25 +270,6 @@ mod tests {
 
         assert_eq!(outputs[0].value, 400);
         assert_eq!(slew(outputs[0].value, 600, 10), 410);
-    }
-
-    // ── clamp_to_channel tests ──
-
-    #[test]
-    fn clamp_above_max_returns_max() {
-        assert_eq!(clamp_to_channel(700, 200, 600), 600);
-        assert_eq!(clamp_to_channel(i32::MAX, 200, 600), 600);
-    }
-
-    #[test]
-    fn clamp_below_min_returns_min() {
-        assert_eq!(clamp_to_channel(100, 200, 600), 200);
-        assert_eq!(clamp_to_channel(i32::MIN, 200, 600), 200);
-    }
-
-    #[test]
-    fn clamp_in_range_returns_input() {
-        assert_eq!(clamp_to_channel(400, 200, 600), 400);
     }
 
     // ── guard_pwm_value (item #16) tests ──

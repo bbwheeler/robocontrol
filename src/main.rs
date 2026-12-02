@@ -10,8 +10,8 @@
 mod config;
 mod pwm;
 
-use anyhow::{bail, Context, Result};
-use config::AppConfig;
+use anyhow::{anyhow, Context, Result};
+use config::{AppConfig, ChannelConfig};
 use linux_embedded_hal::I2cdev;
 use mavlink::common::MavMessage;
 use mavlink::peek_reader::PeekReader;
@@ -35,6 +35,10 @@ fn main() -> Result<()> {
     // Open the MAVLink UDP socket for receiving commands.
     let bind_addr = format!("0.0.0.0:{}", app.static_config.mav.port);
     let udp = UdpSocket::bind(&bind_addr).with_context(|| format!("bind {}", bind_addr))?;
+    // Set once: `recv_frame` treats the timeout as "no datagram this iteration",
+    // and the 50 ms bound is what caps the Ctrl+C latency in Step 8.
+    udp.set_read_timeout(Some(Duration::from_millis(50)))
+        .context("set MAVLink socket read timeout")?;
     log::info!("MAVLink listener on {}", bind_addr);
 
     // Initialize PCA9685 driver using linux-embedded-hal.
@@ -65,22 +69,12 @@ fn main() -> Result<()> {
     // Written once here, then the main loop begins; the PCA9685 keeps the last
     // written neutral pulse until the first MAVLink command overwrites it,
     // covering the ~1–2 s neutral window most ESCs need to arm.
-    let mut active_outputs: Vec<pwm::AbsoluteControlOutput> = Vec::new();
-    for ch in &app.channels {
-        let channel = match to_pca_channel(ch.pwm_channel) {
-            Some(ch) => ch,
-            None => bail!("pwm_channel {} is out of range (valid 0..=15)", ch.pwm_channel),
-        };
-        active_outputs.push(pwm::AbsoluteControlOutput {
-            pwm_channel: ch.pwm_channel,
-            channel,
-            value: ch.neutral,
-            neutral: ch.neutral,
-            min: ch.min,
-            max: ch.max,
-        });
-    }
+    let mut active_outputs = build_outputs(&app.channels).context("build output state")?;
     apply_all(&mut pwm_dev, &active_outputs).context("apply startup neutral outputs")?;
+
+    // Allocated once: a MAVLink v2 frame is at most 280 bytes including the
+    // optional signature, so the loop never re-zeroes a 4 KiB stack object.
+    let mut buf = [0u8; 280];
 
     let mut last_rc_time = Instant::now();
     let mut failsafe = false;
@@ -89,11 +83,10 @@ fn main() -> Result<()> {
     let mut no_rc_warned = false;
 
     loop {
-        // Read one MAVLink frame with a short timeout. `None` covers a timeout,
-        // an unparseable datagram and any non-RC message — none of which may
-        // refresh the watchdog or touch the outputs.
-        udp.set_read_timeout(Some(Duration::from_millis(50))).ok();
-        match recv_frame(&udp, &mut [0u8; 4096]) {
+        // Read one MAVLink frame. `None` covers a timeout, an unparseable
+        // datagram and any non-RC message — none of which may refresh the
+        // watchdog or touch the outputs.
+        match recv_frame(&udp, &mut buf) {
             Some((header, raw)) => {
                 if !rc_seen {
                     rc_seen = true;
@@ -139,54 +132,54 @@ fn main() -> Result<()> {
     }
 }
 
+/// Build the per-channel output state from the validated config.
+///
+/// The outputs come out in `channels` order — [`process_raw_channels`] pairs
+/// them back up with `zip` — and each starts at its configured neutral so the
+/// first frame slews from neutral rather than jumping.
+fn build_outputs(channels: &[ChannelConfig]) -> Result<Vec<pwm::AbsoluteControlOutput>> {
+    channels
+        .iter()
+        .map(|ch| {
+            let channel = Channel::try_from(ch.pwm_channel).map_err(|()| {
+                anyhow!(
+                    "pwm_channel {} is out of range (valid 0..=15)",
+                    ch.pwm_channel
+                )
+            })?;
+            Ok(pwm::AbsoluteControlOutput {
+                pwm_channel: ch.pwm_channel,
+                channel,
+                value: ch.neutral,
+                neutral: ch.neutral,
+                min: ch.min,
+                max: ch.max,
+            })
+        })
+        .collect()
+}
+
 /// Translate 8 raw MAVLink channel values into slewed PWM duty counts and write
 /// them to the PCA9685.
 ///
-/// `raw_values` is indexed by MAVLink channel position (0-based), matching the
-/// order the sending GCS emitted.
+/// `raw_values` is indexed by MAVLink channel position (0-based). Both
+/// `active_outputs` and `app.channels` are in config order — the outputs are
+/// built from the channels once at startup — so a plain `zip` pairs each
+/// channel with its output and the old `position()` scan is unnecessary.
 fn process_raw_channels(
     pwm_dev: &mut Pca9685<I2cdev>,
     app: &AppConfig,
-    active_outputs: &mut Vec<pwm::AbsoluteControlOutput>,
-    raw_values: &[u16],
+    active_outputs: &mut [pwm::AbsoluteControlOutput],
+    raw_values: &[u16; 8],
 ) -> Result<()> {
-    for ch in &app.channels {
+    for (ch, output) in app.channels.iter().zip(active_outputs.iter_mut()) {
+        // Config validation guarantees `mavlink_channel` is in 1..=8, so the
+        // 0-based index always lands inside the fixed `[u16; 8]`.
         let mav_ch = (ch.mavlink_channel - 1) as usize;
-        if mav_ch >= raw_values.len() {
-            continue;
-        }
-        let raw_val = raw_values[mav_ch];
-
-        // Translate raw MAVLink pulse width to calibrated PWM duty count.
-        let duty = pwm::mavlink_raw_to_pwm(raw_val, ch.min, ch.max, ch.neutral);
-
-        // Reuse the `Channel` cached on the previous `AbsoluteControlOutput`
-        // (populated at startup) and update `value` in place. `to_pca_channel`
-        // is only the defensive fallback for a channel that was never
-        // pre-populated (unreachable in practice).
-        match active_outputs.iter().position(|o| o.pwm_channel == ch.pwm_channel) {
-            Some(pos) => {
-                let prev_value = active_outputs[pos].value;
-                let new_value = if prev_value == duty {
-                    duty
-                } else {
-                    pwm::slew(prev_value, duty, ch.max_step)
-                };
-                active_outputs[pos].value = new_value;
-            }
-            None => {
-                let channel = to_pca_channel(ch.pwm_channel)
-                    .with_context(|| format!("pwm_channel {} is out of range (valid 0..=15)", ch.pwm_channel))?;
-                active_outputs.push(pwm::AbsoluteControlOutput {
-                    pwm_channel: ch.pwm_channel,
-                    channel,
-                    value: duty,
-                    neutral: ch.neutral,
-                    min: ch.min,
-                    max: ch.max,
-                });
-            }
-        }
+        let target = pwm::mavlink_raw_to_pwm(raw_values[mav_ch], ch.min, ch.max, ch.neutral);
+        // `slew` returns `current` unchanged when it already equals the
+        // target, so no equality check is needed here.
+        output.value = pwm::slew(output.value, target, ch.max_step);
     }
 
     apply_all(pwm_dev, active_outputs).context("apply PWM outputs")
@@ -247,10 +240,10 @@ fn parse_mavlink(data: &[u8]) -> Option<(MavHeader, MavMessage)> {
 /// `RC_CHANNELS_OVERRIDE`, or `None` for a malformed frame or any other
 /// message type.
 ///
-/// Pure: no socket, no hardware, no timestamp. [`recv_frame`] also needs the
-/// frame's header and so parses once through [`rc_channels`]; this byte-level
-/// entry point is what the tests drive.
-#[allow(dead_code)]
+/// Pure: no socket, no hardware, no timestamp. It is the byte-level entry
+/// point the tests drive; [`recv_frame`] parses the same frame once through
+/// [`parse_mavlink`] because it also needs the sender header for logging.
+#[cfg(test)]
 fn parse_rc_override(data: &[u8]) -> Option<[u16; 8]> {
     parse_mavlink(data).and_then(|(_, msg)| rc_channels(&msg))
 }
@@ -312,34 +305,6 @@ fn send_neutral(
 ) -> Result<()> {
     pwm::snap_to_neutral(active_outputs);
     apply_all(pwm_dev, active_outputs).context("apply watchdog PWM outputs")
-}
-
-/// Convert the config's raw PWM channel number (0–15) into the pca9685 Channel enum.
-///
-/// Returns `None` for any value >= 16: the PCA9685 exposes only channels 0–15,
-/// and callers must surface a clear error rather than silently mapping an
-/// invalid channel onto C0. (Normally unreachable — `config::build` rejects
-/// out-of-range `pwm_channel` values at config load time — but defense in depth.)
-fn to_pca_channel(ch: u8) -> Option<Channel> {
-    match ch {
-        0  => Some(Channel::C0),
-        1  => Some(Channel::C1),
-        2  => Some(Channel::C2),
-        3  => Some(Channel::C3),
-        4  => Some(Channel::C4),
-        5  => Some(Channel::C5),
-        6  => Some(Channel::C6),
-        7  => Some(Channel::C7),
-        8  => Some(Channel::C8),
-        9  => Some(Channel::C9),
-        10 => Some(Channel::C10),
-        11 => Some(Channel::C11),
-        12 => Some(Channel::C12),
-        13 => Some(Channel::C13),
-        14 => Some(Channel::C14),
-        15 => Some(Channel::C15),
-        _ => None,
-    }
 }
 
 // ── Unit Tests ──
@@ -420,5 +385,49 @@ mod tests {
         let (header, raw) = recv_frame(&rx, &mut buf).expect("RC frame decoded");
         assert_eq!(header.system_id, 255);
         assert_eq!(raw, [1600, 0, 1400, 0, 0, 0, 0, 0]);
+    }
+
+    /// A `[[channel]]` entry with the given PWM output and otherwise arbitrary
+    /// but valid values.
+    fn channel_config(pwm_channel: u8) -> ChannelConfig {
+        ChannelConfig {
+            pwm_channel,
+            min: 200,
+            neutral: 400,
+            max: 600,
+            mavlink_channel: 1,
+            max_step: 10,
+        }
+    }
+
+    #[test]
+    fn outputs_follow_config_order_and_start_at_neutral() {
+        // `process_raw_channels` pairs config entries with outputs by `zip`,
+        // so the construction has to preserve config order and never drop an
+        // entry — a mismatch would drive the wrong PWM channel.
+        let channels = [channel_config(3), channel_config(0)];
+        let outputs = build_outputs(&channels).expect("valid channels");
+
+        assert_eq!(outputs.len(), channels.len());
+        for (ch, out) in channels.iter().zip(&outputs) {
+            assert_eq!(out.pwm_channel, ch.pwm_channel);
+            assert_eq!(out.channel, Channel::try_from(ch.pwm_channel).unwrap());
+            assert_eq!(out.value, ch.neutral, "outputs start at neutral");
+            assert_eq!(
+                (out.min, out.neutral, out.max),
+                (ch.min, ch.neutral, ch.max)
+            );
+        }
+    }
+
+    #[test]
+    fn build_outputs_rejects_out_of_range_pwm_channel() {
+        // Config validation rejects this first; the constructor still fails
+        // loudly instead of silently mapping the port onto C0.
+        let err = build_outputs(&[channel_config(16)]).expect_err("channel 16 is invalid");
+        assert!(
+            format!("{err:#}").contains("pwm_channel 16"),
+            "error should name the channel, got: {err:#}"
+        );
     }
 }
