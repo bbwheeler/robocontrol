@@ -1,9 +1,15 @@
-//! PCA9685 timing math, MAVLink µs mapping and slew-rate limiting.
+//! PCA9685 timing math and the thin hardware output layer.
 //!
-//! Every function here is pure and hardware-free, so the whole pulse-width
-//! chain is unit-tested on the host.
+//! The timing functions are pure and hardware-free, so the whole pulse-width
+//! chain is unit-tested on the host. [`Output`] is the only type in the crate
+//! that touches I2C: it converts microseconds to counts at write time, skips
+//! channels whose value did not change, and drives every channel back to
+//! neutral when it is dropped.
 
-use pwm_pca9685::Channel;
+use crate::control;
+use anyhow::{Context, Result};
+use linux_embedded_hal::I2cdev;
+use pwm_pca9685::{Address, Channel, Pca9685};
 
 /// PCA9685 internal oscillator frequency.
 pub const PCA9685_OSC_HZ: u32 = 25_000_000;
@@ -11,59 +17,8 @@ pub const PCA9685_OSC_HZ: u32 = 25_000_000;
 /// PCA9685 PWM resolution: 12 bits.
 pub const PCA9685_COUNTS: u32 = 4096;
 
-// The raw MAVLink pulse range this application assumes (1000–2000 µs). These
-// are application assumptions about `RC_CHANNELS_OVERRIDE`, not protocol
-// constants: `0` means "channel unused" and `u16::MAX` means "pass through
-// neutral".
-const RAW_MIN: u16 = 1000;
-const RAW_NEUTRAL: u16 = 1500;
-const RAW_MAX: u16 = 2000;
-
-/// Per-channel control state: the pulse the PCA9685 should emit right now.
-///
-/// Values are microseconds, exactly as written in `config.toml`; the 12-bit
-/// counts are derived with [`counts_for_us`] only when a write happens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AbsoluteControlOutput {
-    pub pwm_channel: u8,
-    pub channel: Channel,
-    /// Slewed pulse width currently applied, in microseconds.
-    pub current_us: u16,
-    pub min_us: u16,
-    pub neutral_us: u16,
-    pub max_us: u16,
-    pub max_step_us: u16,
-    /// Set while the last raw value was out of range, so each excursion warns
-    /// once instead of at 64 Hz. Cleared when the input returns to range.
-    pub oob_warned: bool,
-}
-
-impl AbsoluteControlOutput {
-    /// Advance this channel by one received frame.
-    ///
-    /// The raw MAVLink value is mapped onto the channel's calibrated µs range
-    /// (which also flags out-of-range input), then slewed toward it by at most
-    /// `max_step_us`.
-    pub fn apply_raw(&mut self, raw: u16) {
-        let (target_us, out_of_range) = raw_to_us(raw, self.min_us, self.neutral_us, self.max_us);
-
-        if out_of_range {
-            if !self.oob_warned {
-                self.oob_warned = true;
-                log::warn!(
-                    "CH{}: raw {} outside 1000..=2000 us, clamping to {} us",
-                    self.pwm_channel,
-                    raw,
-                    target_us
-                );
-            }
-        } else {
-            self.oob_warned = false;
-        }
-
-        self.current_us = slew(self.current_us, target_us, self.max_step_us);
-    }
-}
+/// "Nothing written yet" marker for [`Output::last`]; real counts are 12-bit.
+const UNKNOWN_COUNTS: u16 = u16::MAX;
 
 /// round(25e6 / (4096*hz)) - 1: the PCA9685 `PRE_SCALE` value for `hz`.
 ///
@@ -86,56 +41,86 @@ pub fn counts_for_us(us: u16, prescale: u8) -> u16 {
     ((us as u32 * 25 + div / 2) / div).min(4095) as u16
 }
 
-/// Map a 1000–2000 µs MAVLink value onto a channel's calibrated µs range.
-///
-/// `0` and `u16::MAX` are the protocol's "unused"/"pass-through" sentinels and
-/// map to `neutral_us` without being reported as out of range. Any other value
-/// outside 1000..=2000 is clamped to that edge and reported: the returned flag
-/// is `true` exactly when the caller's input was clamped.
-pub fn raw_to_us(raw: u16, min_us: u16, neutral_us: u16, max_us: u16) -> (u16, bool) {
-    let (raw, out_of_range) = match raw {
-        0 | u16::MAX => return (neutral_us, false),
-        r if r < RAW_MIN => (RAW_MIN, true),
-        r if r > RAW_MAX => (RAW_MAX, true),
-        r => (r, false),
-    };
-
-    let delta = raw as i32 - RAW_NEUTRAL as i32; // -500..=500
-    let neutral = neutral_us as i32;
-    let target = if delta >= 0 {
-        neutral + delta * (max_us as i32 - neutral) / 500
-    } else {
-        neutral + delta * (neutral - min_us as i32) / 500
-    };
-    (target as u16, out_of_range)
+/// A PCA9685 driven with per-channel pulse widths in microseconds.
+pub struct Output {
+    dev: Pca9685<I2cdev>,
+    prescale: u8,
+    /// `(pwm_channel, channel, counts)` to write from `Drop`.
+    neutral: Vec<(u8, Channel, u16)>,
+    /// Last counts written per PWM channel, indexed by `pwm_channel`.
+    last: [u16; 16],
 }
 
-/// Slew-rate-limited step: moves `current` toward `target` by at most `max_step`.
-///
-/// If `current == target`, returns `current` immediately.
-#[inline]
-pub fn slew(current: u16, target: u16, max_step: u16) -> u16 {
-    if current == target {
-        return current;
+impl Output {
+    /// Open the I2C bus, configure the prescale and enable the outputs.
+    ///
+    /// `neutral` is the precomputed neutral write for every configured channel
+    /// (see [`control::Control::neutral_output`]); it is kept so `Drop` can put
+    /// the hardware back to neutral without consulting the control state.
+    pub fn open(
+        path: &str,
+        address: u8,
+        prescale: u8,
+        neutral: Vec<(u8, Channel, u16)>,
+    ) -> Result<Self> {
+        let i2c = I2cdev::new(path).with_context(|| format!("Failed to open I2C bus '{path}'"))?;
+        let mut dev = Pca9685::new(i2c, Address::from(address)).context("PCA9685 new")?;
+        dev.set_prescale(prescale).context("PCA9685 set_prescale")?;
+        dev.enable().context("PCA9685 enable")?;
+
+        Ok(Self {
+            dev,
+            prescale,
+            neutral,
+            last: [UNKNOWN_COUNTS; 16],
+        })
     }
-    if target > current {
-        (current + max_step).min(target)
-    } else {
-        (current.saturating_sub(max_step)).max(target)
+
+    /// Write every channel's current pulse width.
+    ///
+    /// Channels whose counts did not change since the last write are skipped
+    /// (D7), so an idle stick costs no I2C traffic.
+    pub fn write(&mut self, channels: &[control::ChannelState]) -> Result<()> {
+        for ch in channels {
+            let counts = counts_for_us(ch.current_us(), self.prescale);
+            self.write_one(ch.pwm_channel, ch.channel, counts)?;
+        }
+        Ok(())
+    }
+
+    /// Write one channel unless the same counts were already written.
+    fn write_one(&mut self, pwm_channel: u8, channel: Channel, counts: u16) -> Result<()> {
+        if !needs_write(&self.last, pwm_channel, counts) {
+            return Ok(());
+        }
+        self.dev
+            .set_channel_on_off(channel, 0, counts)
+            .with_context(|| format!("PCA9685 set_channel_on_off on channel {channel:?}"))?;
+        self.last[usize::from(pwm_channel)] = counts;
+        Ok(())
     }
 }
 
-/// Drive every output straight to its own configured `neutral_us` in one step.
-///
-/// This is the watchdog failsafe: intentionally **not** slewed. Safety beats
-/// smoothness — a car must lose throttle now, not after `max_step_us`-sized
-/// increments. Mutating the outputs in place (instead of building a separate
-/// neutral list) keeps the software state identical to what is written to the
-/// hardware, so control resumes from neutral rather than a stale value.
-pub fn snap_to_neutral(outputs: &mut [AbsoluteControlOutput]) {
-    for output in outputs {
-        output.current_us = output.neutral_us;
+impl Drop for Output {
+    fn drop(&mut self) {
+        // Cheap clone of the precomputed neutral list so `self` can be borrowed
+        // mutably for the writes.
+        let neutral = self.neutral.clone();
+        for (pwm_channel, channel, counts) in neutral {
+            if let Err(e) = self.write_one(pwm_channel, channel, counts) {
+                log::error!("failed to write neutral on shutdown: {e:#}");
+                return;
+            }
+        }
+        // The chip stays enabled: the ESC must see a valid neutral signal, not
+        // silence. A dedicated disarm (low-pulse) sequence is not sent.
+        log::info!("outputs neutral on shutdown");
     }
+}
+
+/// Whether `counts` differs from the last value written to `pwm_channel`.
+fn needs_write(last: &[u16; 16], pwm_channel: u8, counts: u16) -> bool {
+    last[usize::from(pwm_channel)] != counts
 }
 
 // ── Unit Tests ──
@@ -143,8 +128,6 @@ pub fn snap_to_neutral(outputs: &mut [AbsoluteControlOutput]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ── PCA9685 timing tests ──
 
     #[test]
     fn prescale_for_50hz_is_121() {
@@ -204,232 +187,20 @@ mod tests {
         assert_eq!(counts_for_us(u16::MAX, 121), 4095);
     }
 
-    // ── raw → µs mapping tests ──
-
     #[test]
-    fn raw_identity_with_shipped_calibration() {
-        // min/neutral/max = 1000/1500/2000 makes the mapping the identity, so
-        // what the basestation sends is exactly what the servo sees.
-        for raw in [1000, 1001, 1250, 1500, 1750, 1999, 2000] {
-            assert_eq!(raw_to_us(raw, 1000, 1500, 2000), (raw, false), "raw {raw}");
-        }
-    }
-
-    #[test]
-    fn raw_sentinels_map_to_neutral_without_flagging() {
-        // 0 = "channel unused", u16::MAX = "pass through": both mean neutral,
-        // and neither is a fault, so no warning.
-        assert_eq!(raw_to_us(0, 1000, 1500, 2000), (1500, false));
-        assert_eq!(raw_to_us(u16::MAX, 1000, 1500, 2000), (1500, false));
-        // The sentinel wins over the calibration: it is the calibrated neutral.
-        assert_eq!(raw_to_us(0, 1100, 1400, 1900), (1400, false));
-        assert_eq!(raw_to_us(u16::MAX, 1100, 1400, 1900), (1400, false));
-    }
-
-    #[test]
-    fn raw_below_range_clamps_to_min_and_flags() {
-        assert_eq!(raw_to_us(900, 1000, 1500, 2000), (1000, true));
-        assert_eq!(raw_to_us(1, 1000, 1500, 2000), (1000, true));
-        assert_eq!(raw_to_us(999, 1000, 1500, 2000), (1000, true));
-    }
-
-    #[test]
-    fn raw_above_range_clamps_to_max_and_flags() {
-        assert_eq!(raw_to_us(2100, 1000, 1500, 2000), (2000, true));
-        assert_eq!(raw_to_us(65534, 1000, 1500, 2000), (2000, true));
-        assert_eq!(raw_to_us(2001, 1000, 1500, 2000), (2000, true));
-    }
-
-    #[test]
-    fn raw_maps_onto_asymmetric_calibration() {
-        // A vehicle whose servo travel is limited: 1250/1750 raw land half way
-        // through the reduced 400 µs half-ranges.
-        let (min_us, neutral_us, max_us) = (1100, 1500, 1900);
-        assert_eq!(raw_to_us(1000, min_us, neutral_us, max_us), (1100, false));
-        assert_eq!(raw_to_us(1250, min_us, neutral_us, max_us), (1300, false));
-        assert_eq!(raw_to_us(1500, min_us, neutral_us, max_us), (1500, false));
-        assert_eq!(raw_to_us(1750, min_us, neutral_us, max_us), (1700, false));
-        assert_eq!(raw_to_us(2000, min_us, neutral_us, max_us), (1900, false));
-    }
-
-    // ── slew tests ──
-
-    #[test]
-    fn slew_current_equals_target_returns_unchanged() {
-        assert_eq!(slew(500, 500, 25), 500);
-    }
-
-    #[test]
-    fn slew_up_steps_by_max_step() {
-        assert_eq!(slew(100, 300, 25), 125);
-    }
-
-    #[test]
-    fn slew_down_steps_by_max_step() {
-        assert_eq!(slew(300, 100, 25), 275);
-    }
-
-    #[test]
-    fn slew_up_exceeding_target_stops_at_target() {
-        assert_eq!(slew(490, 510, 25), 510);
-    }
-
-    #[test]
-    fn slew_down_exceeding_target_stops_at_target() {
-        assert_eq!(slew(510, 490, 25), 490);
-    }
-
-    #[test]
-    fn slew_zero_max_step_never_moves() {
-        // max_step = 0 cannot reach the target; config validation rejects it.
-        assert_eq!(slew(100, 300, 0), 100);
-        assert_eq!(slew(300, 100, 0), 300);
-        assert_eq!(slew(500, 500, 0), 500);
-    }
-
-    #[test]
-    fn slew_underflow_saturates_at_target() {
-        // current < max_step: (current + max_step) = 110, min(110, target=300) = 110
-        let result = slew(10, 300, 100);
-        assert_eq!(result, 110);
-    }
-
-    // ── per-frame update tests ──
-
-    /// A steering-like channel: 1000/1500/2000 µs, 80 µs per frame.
-    fn output() -> AbsoluteControlOutput {
-        AbsoluteControlOutput {
-            pwm_channel: 0,
-            channel: Channel::C0,
-            current_us: 1500,
-            min_us: 1000,
-            neutral_us: 1500,
-            max_us: 2000,
-            max_step_us: 80,
-            oob_warned: false,
-        }
-    }
-
-    #[test]
-    fn apply_raw_slews_toward_the_target() {
-        let mut out = output();
-
-        out.apply_raw(2000);
-        assert_eq!(out.current_us, 1580, "one frame moves one max_step_us");
-
-        // 500 µs at 80 µs/frame: ceil(500/80) = 7 frames to reach full travel.
-        for _ in 0..6 {
-            out.apply_raw(2000);
-        }
-        assert_eq!(out.current_us, 2000);
-    }
-
-    #[test]
-    fn apply_raw_sentinel_drives_neutral_without_warning() {
-        let mut out = output();
-        out.apply_raw(2000);
-        out.apply_raw(2000);
-        assert_eq!(out.current_us, 1660);
-
-        out.apply_raw(0);
-        assert_eq!(out.current_us, 1580);
-        assert!(!out.oob_warned);
-    }
-
-    #[test]
-    fn apply_raw_warns_once_per_out_of_range_excursion() {
-        let mut out = output();
-
-        // Excursion begins: flag set, target clamped to min.
-        out.apply_raw(900);
-        assert!(out.oob_warned);
-        assert_eq!(out.current_us, 1420);
-
-        // Still out of range: flag stays set, so no second warning.
-        out.apply_raw(800);
-        assert!(out.oob_warned);
-
-        // Back in range: flag clears, so the next excursion warns again.
-        out.apply_raw(1500);
-        assert!(!out.oob_warned);
-        out.apply_raw(2100);
-        assert!(out.oob_warned);
-    }
-
-    // ── failsafe (snap to neutral) tests ──
-
-    #[test]
-    fn snap_to_neutral_reaches_neutral_in_one_step() {
-        // Outputs sitting at (or beyond) full deflection must land exactly on
-        // their configured neutral immediately — a single `max_step_us` toward
-        // neutral is a safety failure.
-        let mut outputs = [
-            AbsoluteControlOutput {
-                pwm_channel: 0,
-                channel: Channel::C0,
-                current_us: 2000,
-                min_us: 1000,
-                neutral_us: 1500,
-                max_us: 2000,
-                max_step_us: 10,
-                oob_warned: false,
-            },
-            AbsoluteControlOutput {
-                pwm_channel: 1,
-                channel: Channel::C1,
-                current_us: 1000,
-                min_us: 1000,
-                neutral_us: 1450,
-                max_us: 2000,
-                max_step_us: 10,
-                oob_warned: false,
-            },
-        ];
-
-        snap_to_neutral(&mut outputs);
-
-        assert_eq!(
-            outputs.iter().map(|o| o.current_us).collect::<Vec<_>>(),
-            vec![1500, 1450]
+    fn needs_write_only_when_counts_change() {
+        let mut last = [UNKNOWN_COUNTS; 16];
+        assert!(
+            needs_write(&last, 0, 307),
+            "unknown channel is written once"
         );
-    }
 
-    #[test]
-    fn snap_to_neutral_is_idempotent_and_preserves_channel_mapping() {
-        let mut outputs = [AbsoluteControlOutput {
-            pwm_channel: 3,
-            channel: Channel::C3,
-            current_us: 2000,
-            min_us: 1000,
-            neutral_us: 1500,
-            max_us: 2000,
-            max_step_us: 10,
-            oob_warned: false,
-        }];
-
-        snap_to_neutral(&mut outputs);
-        let after_first = outputs[0];
-        assert_eq!(after_first.current_us, 1500);
-        // The hardware mapping must be untouched: the applied counts come from
-        // these fields, so changing them would write neutral to the wrong pin.
-        assert_eq!(after_first.pwm_channel, 3);
-        assert_eq!(after_first.channel, Channel::C3);
-
-        snap_to_neutral(&mut outputs);
-        assert_eq!(outputs[0], after_first);
-    }
-
-    #[test]
-    fn control_resumes_from_neutral_after_failsafe() {
-        // Software state must agree with the hardware after the failsafe, so a
-        // later full-stick frame slews from neutral instead of a stale value.
-        let mut outputs = [output()];
-        outputs[0].current_us = 2000;
-
-        snap_to_neutral(&mut outputs);
-
-        assert_eq!(outputs[0].current_us, 1500);
-        outputs[0].apply_raw(2000);
-        assert_eq!(outputs[0].current_us, 1580);
+        last[0] = 307;
+        assert!(!needs_write(&last, 0, 307), "same value is skipped");
+        assert!(needs_write(&last, 0, 410), "changed value is written");
+        assert!(
+            needs_write(&last, 1, 307),
+            "each channel tracks its own last value"
+        );
     }
 }
