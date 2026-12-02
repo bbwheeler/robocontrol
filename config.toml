@@ -1,27 +1,33 @@
+# PCA9685 on the Pi's primary I2C bus. 0x40 = all address jumpers open.
 [i2c]
 address = 0x40
 path = "/dev/i2c-1"
 
+# Servo/ESC refresh rate. 50 Hz = 20 ms period, standard for hobby servos and ESCs.
+# The prescale register is derived from this: round(25e6 / (4096 * 50)) - 1 = 121.
 [pwm]
-prescale = 110
+frequency_hz = 50
 
+# Listen for MAVLink RC_CHANNELS_OVERRIDE (64 Hz) here.
 [mav]
 port = 14550
 
-# Steering
+# Channel 0: steering servo (MAVLink chan1).
+# 80 us per received frame ≈ 5120 us/s → full 500 us sweep in ~7 frames ≈ 110 ms.
 [[channel]]
 pwm_channel = 0
-min = 250
-max = 550
-neutral = 400
 mavlink_channel = 1
-max_step = 25
+min_us = 1000
+neutral_us = 1500
+max_us = 2000
+max_step_us = 80
 
-# Throttle
+# Channel 1: throttle ESC (MAVLink chan3).
+# 20 us per frame ≈ 1280 us/s → full 500 us sweep in 25 frames ≈ 390 ms.
 [[channel]]
 pwm_channel = 1
-min = 200
-max = 600
-neutral = 400
 mavlink_channel = 3
-max_step = 10
+min_us = 1000
+neutral_us = 1500
+max_us = 2000
+max_step_us = 20

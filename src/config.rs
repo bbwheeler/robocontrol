@@ -5,14 +5,15 @@
 //! a message naming the offending field, never half-way through the control
 //! loop. Unknown keys are hard errors (`deny_unknown_fields`) so a stale or
 //! misspelled key cannot be ignored silently.
+//!
+//! Pulse widths are microseconds and the PWM frequency is hertz: the PCA9685
+//! prescale and the 12-bit counts are derived from those values in [`crate::pwm`].
 
+use crate::pwm;
 use anyhow::{bail, Result};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
-
-/// PCA9685 outputs are 12-bit: on/off counts run `0..=4095`.
-const PCA9685_MAX_COUNT: u16 = 4095;
 
 /// Number of PWM channels on a PCA9685 (0–15).
 const PWM_CHANNEL_COUNT: u8 = 16;
@@ -20,6 +21,12 @@ const PWM_CHANNEL_COUNT: u8 = 16;
 /// `RC_CHANNELS_OVERRIDE` base channels 1–8. The extension channels
 /// (chan9..chan18) are outside this crate's contract (DESIGN D3).
 const MAVLINK_CHANNELS: RangeInclusive<u8> = 1..=8;
+
+/// PCA9685 prescale 3..=255 expressed as a frequency (D2).
+const FREQUENCY_HZ: RangeInclusive<u16> = 24..=1526;
+
+/// Servo/ESC pulse-width range accepted from `config.toml`, in microseconds.
+const PULSE_US: RangeInclusive<u16> = 500..=2500;
 
 /// 7-bit I2C address space.
 const I2C_MAX_ADDRESS: u8 = 0x7F;
@@ -41,7 +48,8 @@ pub struct I2cConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PwmConfig {
-    pub prescale: u8,
+    /// Servo/ESC refresh rate; the prescale register is derived from it.
+    pub frequency_hz: u16,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -51,15 +59,18 @@ pub struct MavlinkConfig {
 }
 
 /// One `[[channel]]` entry: a PWM output and the MAVLink channel driving it.
+///
+/// `min_us`/`neutral_us`/`max_us` are the calibrated pulse widths of the
+/// attached servo or ESC; `max_step_us` is the slew limit per received frame.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelConfig {
     pub pwm_channel: u8,
-    pub min: u16,
-    pub max: u16,
-    pub neutral: u16,
     pub mavlink_channel: u8,
-    pub max_step: u16,
+    pub min_us: u16,
+    pub neutral_us: u16,
+    pub max_us: u16,
+    pub max_step_us: u16,
 }
 
 #[derive(Debug)]
@@ -107,9 +118,21 @@ fn validate(raw: &RawConfig) -> Result<()> {
     if raw.mav.port == 0 {
         bail!("mav.port 0 is not a valid UDP port");
     }
+    if !FREQUENCY_HZ.contains(&raw.pwm.frequency_hz) {
+        bail!(
+            "pwm.frequency_hz {} is out of range (valid 24..=1526 Hz)",
+            raw.pwm.frequency_hz,
+        );
+    }
     if raw.channel.is_empty() {
         bail!("no [[channel]] entries configured — nothing to drive");
     }
+
+    // The prescale the frequency implies, and the pulse width it allows. A
+    // pulse longer than one period would make the chip hold the line high
+    // across the next cycle, so it is rejected here instead of on the bench.
+    let prescale = pwm::prescale_for_hz(raw.pwm.frequency_hz);
+    let period_us = pwm::period_us(prescale);
 
     let mut seen_pwm: HashSet<u8> = HashSet::new();
     let mut seen_mav: HashSet<u8> = HashSet::new();
@@ -128,24 +151,33 @@ fn validate(raw: &RawConfig) -> Result<()> {
                 ch.mavlink_channel,
             );
         }
-        // Counts above 4095 make the driver return an error mid-run, which
-        // aborts `main` while the chip keeps emitting the last pulse.
-        for (field, value) in [("min", ch.min), ("neutral", ch.neutral), ("max", ch.max)] {
-            if value > PCA9685_MAX_COUNT {
-                bail!("channel[{i}]: {field} {value} exceeds the PCA9685 range (max 4095)");
+        for (field, value) in [
+            ("min_us", ch.min_us),
+            ("neutral_us", ch.neutral_us),
+            ("max_us", ch.max_us),
+        ] {
+            if !PULSE_US.contains(&value) {
+                bail!("channel[{i}]: {field} {value} is out of range (valid 500..=2500 us)");
             }
         }
-        if !(ch.min <= ch.neutral && ch.neutral <= ch.max) {
+        if !(ch.min_us <= ch.neutral_us && ch.neutral_us <= ch.max_us) {
             bail!(
-                "channel[{i}]: pulse widths must satisfy min <= neutral <= max, \
-                 got min={} neutral={} max={}",
-                ch.min,
-                ch.neutral,
-                ch.max,
+                "channel[{i}]: pulse widths must satisfy min_us <= neutral_us <= max_us, \
+                 got min_us={} neutral_us={} max_us={}",
+                ch.min_us,
+                ch.neutral_us,
+                ch.max_us,
             );
         }
-        if ch.max_step == 0 {
-            bail!("channel[{i}]: max_step must be at least 1");
+        if ch.max_us as u32 > period_us {
+            bail!(
+                "channel[{i}]: max_us {} exceeds the {period_us} us PWM period at {} Hz",
+                ch.max_us,
+                raw.pwm.frequency_hz,
+            );
+        }
+        if ch.max_step_us == 0 {
+            bail!("channel[{i}]: max_step_us must be at least 1");
         }
         if !seen_pwm.insert(ch.pwm_channel) {
             bail!(
@@ -177,10 +209,11 @@ pub fn load() -> Result<AppConfig> {
     let result = AppConfig::from_raw(raw)?;
 
     log::info!(
-        "Config loaded: {} active channels, I2C path={}, port={}",
+        "Config loaded: {} active channels, I2C path={}, port={}, {} Hz",
         result.channels.len(),
         result.static_config.i2c.path,
         result.static_config.mav.port,
+        result.static_config.pwm.frequency_hz,
     );
 
     Ok(result)
@@ -206,10 +239,10 @@ mod tests {
     struct Ch {
         pwm_channel: u8,
         mavlink_channel: u8,
-        min: u16,
-        neutral: u16,
-        max: u16,
-        max_step: u16,
+        min_us: u16,
+        neutral_us: u16,
+        max_us: u16,
+        max_step_us: u16,
     }
 
     impl Default for Ch {
@@ -217,10 +250,10 @@ mod tests {
             Self {
                 pwm_channel: 0,
                 mavlink_channel: 1,
-                min: 250,
-                neutral: 400,
-                max: 550,
-                max_step: 25,
+                min_us: 1000,
+                neutral_us: 1500,
+                max_us: 2000,
+                max_step_us: 80,
             }
         }
     }
@@ -228,14 +261,14 @@ mod tests {
     impl Ch {
         fn toml(&self) -> String {
             format!(
-                "[[channel]]\npwm_channel = {}\nmin = {}\nmax = {}\nneutral = {}\n\
-                 mavlink_channel = {}\nmax_step = {}\n",
+                "[[channel]]\npwm_channel = {}\nmavlink_channel = {}\n\
+                 min_us = {}\nneutral_us = {}\nmax_us = {}\nmax_step_us = {}\n",
                 self.pwm_channel,
-                self.min,
-                self.max,
-                self.neutral,
                 self.mavlink_channel,
-                self.max_step,
+                self.min_us,
+                self.neutral_us,
+                self.max_us,
+                self.max_step_us,
             )
         }
     }
@@ -244,7 +277,7 @@ mod tests {
     fn doc_with(channels: &str) -> String {
         format!(
             "[i2c]\naddress = 0x40\npath = \"/dev/i2c-1\"\n\n\
-             [pwm]\nprescale = 110\n\n\
+             [pwm]\nfrequency_hz = 50\n\n\
              [mav]\nport = 14550\n\n{channels}"
         )
     }
@@ -271,7 +304,7 @@ mod tests {
 
         assert_eq!(cfg.static_config.i2c.address, 0x40);
         assert_eq!(cfg.static_config.i2c.path, "/dev/i2c-1");
-        assert_eq!(cfg.static_config.pwm.prescale, 110);
+        assert_eq!(cfg.static_config.pwm.frequency_hz, 50);
         assert_eq!(cfg.static_config.mav.port, 14550);
 
         let channels: Vec<(u8, u8, u16, u16, u16, u16)> = cfg
@@ -281,17 +314,33 @@ mod tests {
                 (
                     c.pwm_channel,
                     c.mavlink_channel,
-                    c.min,
-                    c.neutral,
-                    c.max,
-                    c.max_step,
+                    c.min_us,
+                    c.neutral_us,
+                    c.max_us,
+                    c.max_step_us,
                 )
             })
             .collect();
         assert_eq!(
             channels,
-            vec![(0, 1, 250, 400, 550, 25), (1, 3, 200, 400, 600, 10)]
+            vec![(0, 1, 1000, 1500, 2000, 80), (1, 3, 1000, 1500, 2000, 20)]
         );
+
+        // The shipped config is the calibration the design documents: 50 Hz →
+        // prescale 121, and 1000/1500/2000 µs → 205/307/410 counts.
+        let prescale = pwm::prescale_for_hz(cfg.static_config.pwm.frequency_hz);
+        assert_eq!(prescale, 121);
+        assert_eq!(pwm::period_us(prescale), 19_988);
+        for ch in &cfg.channels {
+            assert_eq!(
+                (
+                    pwm::counts_for_us(ch.min_us, prescale),
+                    pwm::counts_for_us(ch.neutral_us, prescale),
+                    pwm::counts_for_us(ch.max_us, prescale),
+                ),
+                (205, 307, 410)
+            );
+        }
     }
 
     #[test]
@@ -299,9 +348,9 @@ mod tests {
         // min/neutral/max need not be symmetric around neutral.
         let cfg = from_toml_str(&doc(&[
             Ch {
-                min: 300,
-                neutral: 500,
-                max: 1000,
+                min_us: 1100,
+                neutral_us: 1500,
+                max_us: 1900,
                 ..Default::default()
             },
             Ch {
@@ -313,7 +362,11 @@ mod tests {
         .expect("asymmetric bounds are valid");
 
         assert_eq!(cfg.channels.len(), 2);
-        assert_eq!(cfg.channels[0].neutral, 500);
+        assert_eq!(cfg.channels[0].neutral_us, 1500);
+        assert_eq!(
+            (cfg.channels[0].min_us, cfg.channels[0].max_us),
+            (1100, 1900)
+        );
     }
 
     #[test]
@@ -347,63 +400,84 @@ mod tests {
     }
 
     #[test]
-    fn bound_above_pca9685_range_is_rejected() {
-        // The driver returns InvalidInputData for counts > 4095, which used to
-        // exit `main` while the chip kept emitting the last pulse (P7).
-        let over = |min, neutral, max| {
-            doc(&[Ch {
-                min,
-                neutral,
-                max,
-                ..Default::default()
-            }])
-        };
-        assert_rejected(
-            &over(4096, 4096, 4096),
-            "min 4096 exceeds the PCA9685 range",
-        );
-        assert_rejected(
-            &over(250, 4096, 4096),
-            "neutral 4096 exceeds the PCA9685 range",
-        );
-        assert_rejected(&over(250, 400, 4096), "max 4096 exceeds the PCA9685 range");
+    fn frequency_below_minimum_is_rejected() {
+        // 10 Hz would need a prescale above the PCA9685's 8-bit register.
+        let toml = doc(&[Ch::default()]).replace("frequency_hz = 50", "frequency_hz = 10");
+        assert_rejected(&toml, "pwm.frequency_hz 10 is out of range");
+    }
+
+    #[test]
+    fn frequency_above_maximum_is_rejected() {
+        let toml = doc(&[Ch::default()]).replace("frequency_hz = 50", "frequency_hz = 2000");
+        assert_rejected(&toml, "pwm.frequency_hz 2000 is out of range");
+    }
+
+    #[test]
+    fn pulse_below_500us_is_rejected() {
+        let toml = doc(&[Ch {
+            min_us: 400,
+            ..Default::default()
+        }]);
+        assert_rejected(&toml, "min_us 400 is out of range");
+    }
+
+    #[test]
+    fn pulse_above_2500us_is_rejected() {
+        let toml = doc(&[Ch {
+            max_us: 2600,
+            ..Default::default()
+        }]);
+        assert_rejected(&toml, "max_us 2600 is out of range");
+    }
+
+    #[test]
+    fn pulse_longer_than_the_pwm_period_is_rejected() {
+        // 400 Hz → prescale 14 → 2457 µs period, so a 2500 µs pulse would run
+        // into the next cycle (P7: never let a pulse exceed the period).
+        let toml = doc(&[Ch {
+            max_us: 2500,
+            ..Default::default()
+        }])
+        .replace("frequency_hz = 50", "frequency_hz = 400");
+        assert_rejected(&toml, "exceeds the 2457 us PWM period at 400 Hz");
     }
 
     #[test]
     fn min_above_neutral_is_rejected() {
         let toml = doc(&[Ch {
-            min: 450,
+            min_us: 1600,
             ..Default::default()
         }]);
-        assert_rejected(&toml, "min <= neutral <= max");
+        assert_rejected(&toml, "min_us <= neutral_us <= max_us");
     }
 
     #[test]
     fn neutral_above_max_is_rejected() {
         let toml = doc(&[Ch {
-            neutral: 600,
+            neutral_us: 2100,
             ..Default::default()
         }]);
-        assert_rejected(&toml, "min <= neutral <= max");
+        assert_rejected(&toml, "min_us <= neutral_us <= max_us");
     }
 
     #[test]
     fn min_above_max_is_rejected() {
         let toml = doc(&[Ch {
-            min: 600,
+            min_us: 2000,
+            neutral_us: 1000,
             ..Default::default()
         }]);
-        assert_rejected(&toml, "min <= neutral <= max");
+        assert_rejected(&toml, "min_us <= neutral_us <= max_us");
     }
 
     #[test]
     fn zero_max_step_is_rejected() {
         // A zero step can never reach the target (Step 7 tightens the range).
         let toml = doc(&[Ch {
-            max_step: 0,
+            max_step_us: 0,
             ..Default::default()
         }]);
-        assert_rejected(&toml, "max_step must be at least 1");
+        assert_rejected(&toml, "max_step_us must be at least 1");
     }
 
     #[test]
@@ -453,17 +527,17 @@ mod tests {
     #[test]
     fn unknown_keys_are_rejected() {
         // Stale keys must not pass silently: `[controls]` was removed in
-        // Step 3, and a `max_step` typo would otherwise leave the default 0.
+        // Step 3, and `prescale`/`max_step` are pre-Step-5 names.
         let with_controls = format!(
             "[controls]\nsteering = 0\nthrottle = 1\n\n{}",
             doc(&[Ch::default()])
         );
         assert_rejected(&with_controls, "controls");
 
-        let with_prescale_typo = doc(&[Ch::default()]).replace("prescale = 110", "prescale_ = 110");
-        assert_rejected(&with_prescale_typo, "prescale");
+        let with_prescale = doc(&[Ch::default()]).replace("frequency_hz = 50", "prescale = 110");
+        assert_rejected(&with_prescale, "prescale");
 
-        let with_channel_typo = doc(&[Ch::default()]).replace("max_step = 25", "max_step_us = 25");
-        assert_rejected(&with_channel_typo, "max_step_us");
+        let with_counts_typo = doc(&[Ch::default()]).replace("max_step_us = 80", "max_step = 80");
+        assert_rejected(&with_counts_typo, "max_step");
     }
 }

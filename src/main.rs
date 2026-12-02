@@ -16,7 +16,6 @@ use linux_embedded_hal::I2cdev;
 use mavlink::common::MavMessage;
 use mavlink::peek_reader::PeekReader;
 use mavlink::MavHeader;
-use pwm::guard_pwm_value;
 use pwm_pca9685::{Address, Channel, Pca9685};
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
@@ -46,22 +45,31 @@ fn main() -> Result<()> {
     let addr = app.static_config.i2c.address;
     let mut pwm_dev = open_pca9685(dev_path, addr)
         .with_context(|| format!("init pca9685 on {}", dev_path))?;
+    // The prescale is derived from the configured frequency, so the µs→counts
+    // conversion below uses the same timing the chip actually runs at.
+    let prescale = pwm::prescale_for_hz(app.static_config.pwm.frequency_hz);
     pwm_dev
-        .set_prescale(app.static_config.pwm.prescale)
+        .set_prescale(prescale)
         .context("PCA9685 set_prescale")?;
     pwm_dev.enable().context("PCA9685 enable")?;
-    log::info!("PCA9685 initialized on {}", dev_path);
+    log::info!(
+        "PCA9685 initialized on {} at {} Hz (prescale {}, {} us period)",
+        dev_path,
+        app.static_config.pwm.frequency_hz,
+        prescale,
+        pwm::period_us(prescale),
+    );
 
     // Log configured channels.
     for ch in &app.channels {
         log::debug!(
-            "CH{}: min={} max={} neutral={} mavlink_ch={} step={}",
+            "CH{}: mavlink_ch={} min={}us neutral={}us max={}us step={}us",
             ch.pwm_channel,
-            ch.min,
-            ch.max,
-            ch.neutral,
             ch.mavlink_channel,
-            ch.max_step,
+            ch.min_us,
+            ch.neutral_us,
+            ch.max_us,
+            ch.max_step_us,
         );
     }
 
@@ -70,7 +78,7 @@ fn main() -> Result<()> {
     // written neutral pulse until the first MAVLink command overwrites it,
     // covering the ~1–2 s neutral window most ESCs need to arm.
     let mut active_outputs = build_outputs(&app.channels).context("build output state")?;
-    apply_all(&mut pwm_dev, &active_outputs).context("apply startup neutral outputs")?;
+    apply_all(&mut pwm_dev, &active_outputs, prescale).context("apply startup neutral outputs")?;
 
     // Allocated once: a MAVLink v2 frame is at most 280 bytes including the
     // optional signature, so the loop never re-zeroes a 4 KiB stack object.
@@ -102,7 +110,7 @@ fn main() -> Result<()> {
                     header.component_id,
                     raw,
                 );
-                process_raw_channels(&mut pwm_dev, &app, &mut active_outputs, &raw)?;
+                process_raw_channels(&mut pwm_dev, &app, &mut active_outputs, &raw, prescale)?;
                 last_rc_time = Instant::now();
                 failsafe = false;
             }
@@ -124,7 +132,7 @@ fn main() -> Result<()> {
                         "Watchdog timeout ({}ms) going neutral",
                         WATCHDOG.as_millis()
                     );
-                    send_neutral(&mut pwm_dev, &mut active_outputs)?;
+                    send_neutral(&mut pwm_dev, &mut active_outputs, prescale)?;
                     failsafe = true;
                 }
             }
@@ -150,17 +158,19 @@ fn build_outputs(channels: &[ChannelConfig]) -> Result<Vec<pwm::AbsoluteControlO
             Ok(pwm::AbsoluteControlOutput {
                 pwm_channel: ch.pwm_channel,
                 channel,
-                value: ch.neutral,
-                neutral: ch.neutral,
-                min: ch.min,
-                max: ch.max,
+                current_us: ch.neutral_us,
+                min_us: ch.min_us,
+                neutral_us: ch.neutral_us,
+                max_us: ch.max_us,
+                max_step_us: ch.max_step_us,
+                oob_warned: false,
             })
         })
         .collect()
 }
 
-/// Translate 8 raw MAVLink channel values into slewed PWM duty counts and write
-/// them to the PCA9685.
+/// Translate 8 raw MAVLink channel values into slewed pulse widths and write
+/// the resulting counts to the PCA9685.
 ///
 /// `raw_values` is indexed by MAVLink channel position (0-based). Both
 /// `active_outputs` and `app.channels` are in config order — the outputs are
@@ -171,18 +181,16 @@ fn process_raw_channels(
     app: &AppConfig,
     active_outputs: &mut [pwm::AbsoluteControlOutput],
     raw_values: &[u16; 8],
+    prescale: u8,
 ) -> Result<()> {
     for (ch, output) in app.channels.iter().zip(active_outputs.iter_mut()) {
         // Config validation guarantees `mavlink_channel` is in 1..=8, so the
         // 0-based index always lands inside the fixed `[u16; 8]`.
         let mav_ch = (ch.mavlink_channel - 1) as usize;
-        let target = pwm::mavlink_raw_to_pwm(raw_values[mav_ch], ch.min, ch.max, ch.neutral);
-        // `slew` returns `current` unchanged when it already equals the
-        // target, so no equality check is needed here.
-        output.value = pwm::slew(output.value, target, ch.max_step);
+        output.apply_raw(raw_values[mav_ch]);
     }
 
-    apply_all(pwm_dev, active_outputs).context("apply PWM outputs")
+    apply_all(pwm_dev, active_outputs, prescale).context("apply PWM outputs")
 }
 
 /// Open and initialize a PCA9685 device on the given I2C bus.
@@ -274,26 +282,30 @@ fn rc_channels(msg: &MavMessage) -> Option<[u16; 8]> {
 
 /// Write all active outputs to the PCA9685 hardware.
 ///
-/// Every value is validated against the bounds the output carries from
-/// `config.toml` *before* it is written (code review item #16). An
-/// out-of-range value is clamped into range and a warning is logged, instead
-/// of being silently accepted by the chip's register clamping — which would
-/// hide the underlying bug (e.g. a config typo with swapped min/max, or a
-/// computed value that escaped the scaling helpers).
-fn apply_all(pwm_dev: &mut Pca9685<I2cdev>, outputs: &[pwm::AbsoluteControlOutput]) -> Result<()> {
+/// The slewed pulse width in microseconds is converted to a 12-bit off-count
+/// here, with the prescale the chip is actually running at. Config validation
+/// guarantees `max_us` fits inside one PWM period, and [`pwm::counts_for_us`]
+/// saturates at 4095, so no value can reach the driver out of range.
+fn apply_all(
+    pwm_dev: &mut Pca9685<I2cdev>,
+    outputs: &[pwm::AbsoluteControlOutput],
+    prescale: u8,
+) -> Result<()> {
     for output in outputs {
-        let value = guard_pwm_value(output.pwm_channel, output.value, output.min, output.max);
+        let counts = pwm::counts_for_us(output.current_us, prescale);
         pwm_dev
-            .set_channel_on_off(output.channel, 0, value)
-            .with_context(|| format!("PCA9685 set_channel_on_off on channel {:?}", output.channel))?;
+            .set_channel_on_off(output.channel, 0, counts)
+            .with_context(|| {
+                format!("PCA9685 set_channel_on_off on channel {:?}", output.channel)
+            })?;
     }
     Ok(())
 }
 
-/// Drive all channels to their configured `neutral` (watchdog failsafe).
+/// Drive all channels to their configured `neutral_us` (watchdog failsafe).
 ///
 /// Neutral is applied in **one step**, not slewed: safety beats smoothness, and
-/// slewing toward neutral meant a channel could sit one `max_step` short of
+/// slewing toward neutral meant a channel could sit one `max_step_us` short of
 /// neutral forever. The active output state is updated in place, so software
 /// and hardware agree and control later resumes from neutral.
 ///
@@ -302,9 +314,10 @@ fn apply_all(pwm_dev: &mut Pca9685<I2cdev>, outputs: &[pwm::AbsoluteControlOutpu
 fn send_neutral(
     pwm_dev: &mut Pca9685<I2cdev>,
     active_outputs: &mut [pwm::AbsoluteControlOutput],
+    prescale: u8,
 ) -> Result<()> {
     pwm::snap_to_neutral(active_outputs);
-    apply_all(pwm_dev, active_outputs).context("apply watchdog PWM outputs")
+    apply_all(pwm_dev, active_outputs, prescale).context("apply watchdog PWM outputs")
 }
 
 // ── Unit Tests ──
@@ -392,11 +405,11 @@ mod tests {
     fn channel_config(pwm_channel: u8) -> ChannelConfig {
         ChannelConfig {
             pwm_channel,
-            min: 200,
-            neutral: 400,
-            max: 600,
             mavlink_channel: 1,
-            max_step: 10,
+            min_us: 1000,
+            neutral_us: 1500,
+            max_us: 2000,
+            max_step_us: 10,
         }
     }
 
@@ -412,11 +425,12 @@ mod tests {
         for (ch, out) in channels.iter().zip(&outputs) {
             assert_eq!(out.pwm_channel, ch.pwm_channel);
             assert_eq!(out.channel, Channel::try_from(ch.pwm_channel).unwrap());
-            assert_eq!(out.value, ch.neutral, "outputs start at neutral");
+            assert_eq!(out.current_us, ch.neutral_us, "outputs start at neutral");
             assert_eq!(
-                (out.min, out.neutral, out.max),
-                (ch.min, ch.neutral, ch.max)
+                (out.min_us, out.neutral_us, out.max_us, out.max_step_us),
+                (ch.min_us, ch.neutral_us, ch.max_us, ch.max_step_us)
             );
+            assert!(!out.oob_warned);
         }
     }
 
