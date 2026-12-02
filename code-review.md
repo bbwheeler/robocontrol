@@ -1,3 +1,6 @@
+> **Historical document, preserved for reference — superseded by DESIGN.md and
+> the current implementation.**
+
 # RoboControl Code Review
 
 ## Critical / Bug

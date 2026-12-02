@@ -1,14 +1,32 @@
 [package]
 name = "robocontrol"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+# Highest MSRV in the graph: config 0.15.22 (and its toml 1.x deps) require
+# 1.85; mavlink 0.17 requires 1.80. Checked with `cargo metadata`.
+rust-version = "1.85"
+
+# Never add `panic = "abort"` to a [profile]: `pwm::Output` writes neutral from
+# `Drop`, and aborting would skip it, leaving the last pulse on the chip.
 
 [dependencies]
 anyhow = "1.0.102"
-config = "0.15.22"
+# Only TOML documents are read (`config.toml`); the default feature set also
+# pulls JSON, YAML, INI, RON, JSON5, `async` and `convert-case` support.
+config = { version = "0.15.22", default-features = false, features = ["toml"] }
+# `termination` also catches SIGTERM (systemd stop) and SIGHUP, not just
+# SIGINT; without it a `systemctl stop` would skip `Drop`.
+ctrlc = { version = "3", features = ["termination"] }
 env_logger = "0.11.10"
-linux-embedded-hal = "0.4.1"
+# Only `I2cdev` is used. The default features add GPIO (cdev + sysfs) and SPI
+# support; `serialport` is a non-optional dependency of 0.4.1 and stays.
+linux-embedded-hal = { version = "0.4.1", default-features = false, features = ["i2c"] }
 log = "0.4.29"
-mavlink = "0.17.1"
+# Only the `common` dialect's `RC_CHANNELS_OVERRIDE` is decoded. The default
+# features add `ardupilotmega`, `udp`, `tcp`, `direct-serial` and `serde`.
+# Build prerequisite: the `git` binary must be on PATH (`sudo apt install git`)
+# — mavlink's build script runs `git --version` and aborts if it cannot. No
+# network is needed: the XML definitions are vendored in the crate.
+mavlink = { version = "0.17.1", default-features = false, features = ["std", "common"] }
 pwm-pca9685 = { version = "1.0.0", features = ["std"] }
 serde = {version = "1.0.228", features = ["derive"]}

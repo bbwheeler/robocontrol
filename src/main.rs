@@ -1,318 +1,369 @@
 //! RoboControl - PCA9685 PWM output driven by MAVLink commands.
 //!
-//! Runs on a Raspberry Pi with a PCA9685 on I2C. Loads `config.toml`,
-//! listens for MAVLink telemetry on the configured UDP port, and maps
-//! raw/scaled channel values to calibrated pulse widths with slew limiting.
+//! Runs on a Raspberry Pi with a PCA9685 on I2C. Loads `config.toml`, listens
+//! for MAVLink `RC_CHANNELS_OVERRIDE` frames on the configured UDP port, and
+//! maps their raw channel values to calibrated, slew-limited pulse widths.
+//!
+//! This file is only wiring. The decision logic is [`control::Control`] (pure,
+//! unit-tested) and the I2C writes are [`pwm::Output`]. Only
+//! `RC_CHANNELS_OVERRIDE` is acted on (design decision D3): it is the only
+//! message the basestation sends, and only it may refresh the watchdog.
 
 mod config;
+mod control;
 mod pwm;
 
-use anyhow::{bail, Context, Result};
-use config::AppConfig;
-use linux_embedded_hal::I2cdev;
+use anyhow::{Context, Result};
+use mavlink::common::MavMessage;
 use mavlink::peek_reader::PeekReader;
 use std::net::UdpSocket;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use pwm::guard_pwm_value;
-use pwm_pca9685::{Address, Channel, Pca9685};
 
-const WATCHDOG_MS: u64 = 500;
+/// No `RC_CHANNELS_OVERRIDE` for this long → outputs snap to neutral.
+const WATCHDOG: Duration = Duration::from_millis(500);
 
-fn main() -> Result<()> {
+/// If no RC frame has arrived this long after start, say so once.
+const NO_RC_WARN_AFTER: Duration = Duration::from_secs(2);
+
+fn main() -> ExitCode {
     env_logger::init();
 
-    let app = config::load().context("failed to load config")?;
-
-    // Open the MAVLink UDP socket for receiving commands.
-    let bind_addr = format!("0.0.0.0:{}", app.static_config.mav.port);
-    let udp = UdpSocket::bind(&bind_addr).with_context(|| format!("bind {}", bind_addr))?;
-    log::info!("MAVLink listener on {}", bind_addr);
-
-    // Initialize PCA9685 driver using linux-embedded-hal.
-    let dev_path = &app.static_config.i2c.path;
-    let addr = app.static_config.i2c.address;
-    let mut pwm_dev = open_pca9685(dev_path, addr)
-        .with_context(|| format!("init pca9685 on {}", dev_path))?;
-    pwm_dev
-        .set_prescale(app.static_config.pwm.prescale)
-        .context("PCA9685 set_prescale")?;
-    pwm_dev.enable().context("PCA9685 enable")?;
-    log::info!("PCA9685 initialized on {}", dev_path);
-
-    // Log configured channels.
-    for ch_block in app.channel_blocks.iter().flatten() {
-        log::debug!(
-            "CH{}: min={} max={} neutral={} mavlink_ch={} step={}",
-            ch_block.pwm_channel,
-            ch_block.min,
-            ch_block.max,
-            ch_block.neutral,
-            ch_block.mavlink_channel,
-            ch_block.max_step,
-        );
-    }
-
-    // Apply neutral pulses to all channels on startup (ESC arming window).
-    // Written once here, then the main loop begins; the PCA9685 keeps the last
-    // written neutral pulse until the first MAVLink command overwrites it,
-    // covering the ~1–2 s neutral window most ESCs need to arm.
-    let mut active_outputs: Vec<pwm::AbsoluteControlOutput> = Vec::new();
-    for ch_block in app.channel_blocks.iter().flatten() {
-        let channel = match to_pca_channel(ch_block.pwm_channel) {
-            Some(ch) => ch,
-            None => bail!("pwm_channel {} is out of range (valid 0..=15)", ch_block.pwm_channel),
-        };
-        active_outputs.push(pwm::AbsoluteControlOutput {
-            pwm_channel: ch_block.pwm_channel,
-            channel,
-            value: ch_block.neutral,
-        });
-    }
-    apply_all(&mut pwm_dev, &app, &active_outputs).context("apply startup neutral outputs")?;
-
-    let mut last_message_time = Instant::now();
-    let mut failsafe = false;
-
-    loop {
-        let now = Instant::now();
-
-        // Read MAVLink message with a short timeout.
-        udp.set_read_timeout(Some(Duration::from_millis(50))).ok();
-        let (header, msg) = match recv_from(&udp, &mut [0u8; 4096]) {
-            Some(m) => m,
-            None if now.duration_since(last_message_time) > Duration::from_millis(WATCHDOG_MS) => {
-                // Latched failsafe: only drive the neutral pulse once when the
-                // watchdog first engages. While latched, skip the redundant I2C
-                // write on each subsequent loop iteration. `last_message_time` is
-                // deliberately NOT reset, so the latch holds until a real MAVLink
-                // message arrives (which re-arms the system below).
-                if !failsafe {
-                    log::warn!("Watchdog timeout ({}ms) going neutral", WATCHDOG_MS);
-                    send_neutral(&mut pwm_dev, &app, &active_outputs)?;
-                    failsafe = true;
-                }
-                continue;
-            }
-            None => continue,
-        };
-
-        last_message_time = now;
-        failsafe = false;
-
-        match msg {
-            mavlink::common::MavMessage::PARAM_VALUE(_) | mavlink::common::MavMessage::HEARTBEAT(_) | mavlink::common::MavMessage::STATUSTEXT(_) => {} // Ignore param values and common telemetry.
-            mavlink::common::MavMessage::RC_CHANNELS_OVERRIDE(msg) => {
-                let raw_values: Vec<u16> = vec![
-                    msg.chan1_raw, msg.chan2_raw, msg.chan3_raw, msg.chan4_raw,
-                    msg.chan5_raw, msg.chan6_raw, msg.chan7_raw, msg.chan8_raw,
-                ];
-                log::debug!(
-                    "RC_CHANNELS_OVERRIDE from sys#{} comp#{} (target_sys#{}): {:?}",
-                    header.system_id, header.component_id, msg.target_system, raw_values,
-                );
-                process_raw_channels(&mut pwm_dev, &app, &mut active_outputs, &raw_values)?;
-            }
-            mavlink::common::MavMessage::RC_CHANNELS_RAW(msg) => {
-                let raw_values: Vec<u16> = vec![
-                    msg.chan1_raw, msg.chan2_raw, msg.chan3_raw, msg.chan4_raw,
-                    msg.chan5_raw, msg.chan6_raw, msg.chan7_raw, msg.chan8_raw,
-                ];
-                log::debug!(
-                    "RC_CHANNELS_RAW from sys#{} comp#{}: {:?}",
-                    header.system_id, header.component_id, raw_values,
-                );
-                process_raw_channels(&mut pwm_dev, &app, &mut active_outputs, &raw_values)?;
-            }
-            mavlink::common::MavMessage::SERVO_OUTPUT_RAW(msg) => {
-                let raw_values: Vec<u16> = vec![
-                    msg.servo1_raw, msg.servo2_raw, msg.servo3_raw, msg.servo4_raw,
-                    msg.servo5_raw, msg.servo6_raw, msg.servo7_raw, msg.servo8_raw,
-                ];
-                log::debug!(
-                    "SERVO_OUTPUT_RAW from sys#{} comp#{}: {:?}",
-                    header.system_id, header.component_id, raw_values,
-                );
-                process_raw_channels(&mut pwm_dev, &app, &mut active_outputs, &raw_values)?;
-            }
-            _ => {
-                log::debug!("Ignoring MAVLink message: {:?}", msg);
-            }
+    // `run` owns `Output`, so every exit path — a `?` error, a panic caught by
+    // the unwinder, or a normal return — drops it and drives neutral before
+    // anything is reported here. Never enable `panic = "abort"` in Cargo.toml:
+    // it skips `Drop` and leaves the last pulse on the chip.
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            log::error!("{e:#}");
+            ExitCode::FAILURE
         }
     }
 }
 
-/// Translate 8 raw MAVLink channel values into slewed PWM duty counts and write
-/// them to the PCA9685.
-///
-/// Shared by every RC-bearing message type (`RC_CHANNELS_OVERRIDE`,
-/// `RC_CHANNELS_RAW`, `SERVO_OUTPUT_RAW`) since they all carry the same 8
-/// raw pulse-width channels. `raw_values` is indexed by MAVLink channel
-/// position (0-based), matching the order the sending GCS emitted.
-fn process_raw_channels(
-    pwm_dev: &mut Pca9685<I2cdev>,
-    app: &AppConfig,
-    active_outputs: &mut Vec<pwm::AbsoluteControlOutput>,
-    raw_values: &[u16],
-) -> Result<()> {
-    for ch_block in app.channel_blocks.iter().flatten() {
-        let mav_ch = (ch_block.mavlink_channel - 1) as usize;
-        if mav_ch >= raw_values.len() {
-            continue;
-        }
-        let raw_val = raw_values[mav_ch];
+fn run() -> Result<()> {
+    // SIGINT (Ctrl+C) and SIGTERM (systemd stop) flip this flag; the loop below
+    // checks it once per 50 ms receive timeout, so shutdown is prompt and `Drop`
+    // still runs. SIGKILL cannot be handled — the ESC's own failsafe is last.
+    let stop = Arc::new(AtomicBool::new(false));
+    ctrlc::set_handler({
+        let stop = Arc::clone(&stop);
+        move || stop.store(true, Ordering::Relaxed)
+    })
+    .context("install SIGINT/SIGTERM handler")?;
 
-        // Translate raw MAVLink pulse width to calibrated PWM duty count.
-        let duty = pwm::mavlink_raw_to_pwm(
-            raw_val, ch_block.min, ch_block.max, ch_block.neutral,
-        );
+    let cfg = config::load().context("failed to load config")?;
 
-        // Reuse the `Channel` cached on the previous `AbsoluteControlOutput`
-        // (populated at startup) and update `value` in place. `to_pca_channel`
-        // is only the defensive fallback for a channel that was never
-        // pre-populated (unreachable in practice).
-        match active_outputs.iter().position(|o| o.pwm_channel == ch_block.pwm_channel) {
-            Some(pos) => {
-                let prev_value = active_outputs[pos].value;
-                let new_value = if prev_value == duty {
-                    duty
-                } else {
-                    pwm::slew(prev_value, duty, ch_block.max_step)
-                };
-                active_outputs[pos].value = new_value;
+    let bind_addr = format!("0.0.0.0:{}", cfg.static_config.mav.port);
+    let socket = UdpSocket::bind(&bind_addr).with_context(|| format!("bind {bind_addr}"))?;
+    // The 50 ms read timeout is what lets the loop notice the watchdog and
+    // (from Step 8) a shutdown flag without blocking.
+    socket
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .context("set MAVLink socket read timeout")?;
+    log::info!("MAVLink listener on {bind_addr}");
+
+    // The prescale is derived from the configured frequency, so the µs→counts
+    // conversion at write time uses the timing the chip actually runs at.
+    let prescale = pwm::prescale_for_hz(cfg.static_config.pwm.frequency_hz);
+    let mut control = control::Control::new(&cfg);
+    let i2c = &cfg.static_config.i2c;
+    let mut output = pwm::Output::open(
+        &i2c.path,
+        i2c.address,
+        prescale,
+        control.neutral_output(prescale),
+    )
+    .with_context(|| format!("init PCA9685 on {}", i2c.path))?;
+    log::info!(
+        "PCA9685 on {} at {} Hz (prescale {}, {} us period)",
+        i2c.path,
+        cfg.static_config.pwm.frequency_hz,
+        prescale,
+        pwm::period_us(prescale),
+    );
+    for ch in control.channels() {
+        log::debug!("{ch:?}");
+    }
+
+    // Startup neutral is the ESC arming window: the chip keeps emitting these
+    // pulses until the first command arrives.
+    output
+        .write(control.channels())
+        .context("apply startup neutral outputs")?;
+
+    // A MAVLink v2 frame is at most 280 bytes including the optional signature.
+    let mut buf = [0u8; 280];
+
+    let mut last_rc = Instant::now();
+    let mut failsafe = false;
+    let start = Instant::now();
+    let mut rc_seen = false;
+    let mut no_rc_warned = false;
+
+    while !stop_requested(&stop) {
+        // `None` covers a timeout, an unparseable datagram and any non-RC
+        // message — none of which may refresh the watchdog or move the outputs.
+        match recv_frame(&socket, &mut buf) {
+            Some(raw) => {
+                if !rc_seen {
+                    rc_seen = true;
+                    log::info!("RC_CHANNELS_OVERRIDE received — driving outputs");
+                }
+                log::debug!("RC_CHANNELS_OVERRIDE: {raw:?}");
+                control.apply(&raw);
+                output
+                    .write(control.channels())
+                    .context("apply PWM outputs")?;
+                last_rc = Instant::now();
+                failsafe = false;
             }
             None => {
-                let channel = to_pca_channel(ch_block.pwm_channel)
-                    .with_context(|| format!("pwm_channel {} is out of range (valid 0..=15)", ch_block.pwm_channel))?;
-                active_outputs.push(pwm::AbsoluteControlOutput {
-                    pwm_channel: ch_block.pwm_channel,
-                    channel,
-                    value: duty,
-                });
+                if !rc_seen && !no_rc_warned && start.elapsed() >= NO_RC_WARN_AFTER {
+                    no_rc_warned = true;
+                    log::warn!(
+                        "No RC overrides received in {}s — check basestation/WFB link",
+                        NO_RC_WARN_AFTER.as_secs(),
+                    );
+                }
+                // Before the first frame there is nothing to fail safe from —
+                // the outputs are already neutral. After a timeout, snap once
+                // and latch until a real RC frame re-arms the outputs.
+                if rc_seen && !failsafe && last_rc.elapsed() >= WATCHDOG {
+                    log::warn!(
+                        "no RC overrides for {}ms — outputs to neutral",
+                        WATCHDOG.as_millis()
+                    );
+                    control.failsafe();
+                    output
+                        .write(control.channels())
+                        .context("apply watchdog PWM outputs")?;
+                    failsafe = true;
+                }
             }
         }
     }
 
-    apply_all(pwm_dev, app, active_outputs).context("apply PWM outputs")
+    log::info!("shutdown requested");
+    Ok(())
 }
 
-/// Open and initialize a PCA9685 device on the given I2C bus.
-fn open_pca9685(path: &str, addr: u8) -> Result<Pca9685<I2cdev>> {
-    let i2c = I2cdev::new(path)
-        .with_context(|| format!("Failed to open I2C bus '{path}'"))?;
-    let address = Address::from(addr);
-    let pca = Pca9685::new(i2c, address)
-        .with_context(|| "PCA9685 new".to_string())?;
-    Ok(pca)
+/// Whether a signal handler has asked the loop to stop.
+fn stop_requested(stop: &AtomicBool) -> bool {
+    stop.load(Ordering::Relaxed)
 }
 
-/// Receive a MAVLink message from the UDP socket, returning None on timeout.
-fn recv_from(socket: &UdpSocket, buf: &mut [u8; 4096]) -> Option<(mavlink::MavHeader, mavlink::common::MavMessage)> {
-    match socket.recv_from(buf) {
-        Ok((received, _addr)) => {
-            if received > 0 {
-                parse_mavlink(&buf[..received])
-            } else {
-                // Zero bytes received is equivalent to a timeout — avoid a hot spin.
-                log::debug!("recv_from: 0 bytes received (timeout)");
-                None
-            }
-        }
-        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
-        Err(e) => {
-            log::error!("MAVLink socket read error: {}", e);
-            None
-        }
-    }
-}
-
-/// Parse raw bytes as a MAVLink V2 message.
+/// Receive the next RC frame from the UDP socket.
 ///
-/// Returns the packet header (which carries the source system/component id)
-/// alongside the decoded message, so callers can log who sent what.
-fn parse_mavlink(data: &[u8]) -> Option<(mavlink::MavHeader, mavlink::common::MavMessage)> {
+/// Returns the eight base channel values, or `None` on read timeout, an
+/// unparseable datagram, or a message that is not `RC_CHANNELS_OVERRIDE`.
+/// Callers therefore cannot refresh the watchdog from non-RC traffic
+/// (heartbeats, parameter values, …).
+fn recv_frame(socket: &UdpSocket, buf: &mut [u8]) -> Option<[u16; 8]> {
+    let received = match socket.recv_from(buf) {
+        Ok((received, _addr)) => received,
+        // Read timeout: no datagram this iteration.
+        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => return None,
+        Err(e) => {
+            log::error!("MAVLink socket read error: {e}");
+            return None;
+        }
+    };
+    if received == 0 {
+        // Zero-byte datagram: nothing to parse; avoid spinning on it.
+        log::debug!("recv_from: ignoring empty datagram");
+        return None;
+    }
+    parse_rc_override(&buf[..received])
+}
+
+/// Decode one MAVLink V2 frame into the eight base `RC_CHANNELS_OVERRIDE`
+/// channels, or `None` for a malformed frame or any other message type.
+///
+/// `chan*_raw` of `0` ("channel unused") and `u16::MAX` ("pass through") are
+/// passed through unchanged; [`control::raw_to_us`] maps both to neutral.
+fn parse_rc_override(data: &[u8]) -> Option<[u16; 8]> {
     let mut reader = PeekReader::new(data);
-    match mavlink::read_v2_msg::<mavlink::common::MavMessage, _>(&mut reader) {
-        Ok((header, msg)) => Some((header, msg)),
+    match mavlink::read_v2_msg::<MavMessage, _>(&mut reader) {
+        Ok((_, MavMessage::RC_CHANNELS_OVERRIDE(msg))) => Some([
+            msg.chan1_raw,
+            msg.chan2_raw,
+            msg.chan3_raw,
+            msg.chan4_raw,
+            msg.chan5_raw,
+            msg.chan6_raw,
+            msg.chan7_raw,
+            msg.chan8_raw,
+        ]),
+        Ok(_) => {
+            log::debug!("ignoring non-RC message");
+            None
+        }
         Err(e) => {
-            log::debug!("Parse error: {}", e);
+            log::debug!("parse error: {e}");
             None
         }
     }
 }
 
-/// Write all active outputs to the PCA9685 hardware.
-///
-/// Every value is validated against its channel's calibrated `[min, max]`
-/// bounds *before* it is written (code review item #16). An out-of-range
-/// value is clamped into range and a warning is logged, instead of being
-/// silently accepted by the chip's register clamping — which would hide the
-/// underlying bug (e.g. a config typo with swapped min/max, or a computed
-/// value that escaped the scaling helpers).
-fn apply_all(pwm_dev: &mut Pca9685<I2cdev>, app: &AppConfig, outputs: &[pwm::AbsoluteControlOutput]) -> Result<()> {
-    for output in outputs {
-        let value = match app.channel_bounds(output.pwm_channel) {
-            Some((min, max)) => guard_pwm_value(output.pwm_channel, output.value, min, max),
-            // No bounds are known for this channel (shouldn't happen, as
-            // outputs are only built from configured channels) — pass through.
-            None => output.value,
-        };
-        pwm_dev
-            .set_channel_on_off(output.channel, 0, value)
-            .with_context(|| format!("PCA9685 set_channel_on_off on channel {:?}", output.channel))?;
-    }
-    Ok(())
-}
+// ── Unit Tests ──
 
-/// Send neutral to all channels (watchdog failsafe).
-///
-/// Applies *slewed* neutral: each channel moves toward its configured
-/// `neutral` value limited by `max_step`. This is **not** a dedicated ESC
-/// disarm (low-pulse) sequence — a hard disconnect relies on the ESC's own
-/// watchdog/failsafe behavior, plus this slewed-to-neutral output.
-fn send_neutral(pwm_dev: &mut Pca9685<I2cdev>, app: &AppConfig, active_outputs: &[pwm::AbsoluteControlOutput]) -> Result<()> {
-    let mut neutral_outputs: Vec<pwm::AbsoluteControlOutput> = Vec::new();
-    for ch_block in app.channel_blocks.iter().flatten() {
-        let prev = active_outputs.iter().find(|o| o.pwm_channel == ch_block.pwm_channel);
-        let new_value = match prev {
-            Some(p) => pwm::slew(p.value, ch_block.neutral, ch_block.max_step),
-            None => ch_block.neutral,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mavlink::common::{HEARTBEAT_DATA, RC_CHANNELS_OVERRIDE_DATA};
+    use mavlink::MavHeader;
+
+    /// Encode `msg` as a MAVLink V2 frame, the way the basestation's `udpout`
+    /// link sends it (sender system id 255).
+    fn encode(msg: &MavMessage) -> Vec<u8> {
+        let header = MavHeader {
+            system_id: 255,
+            component_id: 190,
+            sequence: 0,
         };
-        let channel = to_pca_channel(ch_block.pwm_channel)
-            .with_context(|| format!("pwm_channel {} is out of range (valid 0..=15)", ch_block.pwm_channel))?;
-        neutral_outputs.push(pwm::AbsoluteControlOutput {
-            pwm_channel: ch_block.pwm_channel,
-            channel,
-            value: new_value,
+        let mut buf = vec![0u8; 280];
+        let n = mavlink::write_v2_msg(&mut &mut buf[..], header, msg).expect("encode frame");
+        buf.truncate(n);
+        buf
+    }
+
+    fn rc_override(chan1: u16, chan3: u16) -> MavMessage {
+        MavMessage::RC_CHANNELS_OVERRIDE(RC_CHANNELS_OVERRIDE_DATA {
+            chan1_raw: chan1,
+            chan3_raw: chan3,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn rc_override_round_trip_yields_base_channels() {
+        let frame = encode(&rc_override(1600, 1400));
+
+        assert_eq!(
+            parse_rc_override(&frame),
+            Some([1600, 0, 1400, 0, 0, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn rc_override_neutral_frame_round_trips() {
+        // The basestation's failsafe/disarmed frame: both sticks at centre,
+        // every other channel unused.
+        let frame = encode(&rc_override(1500, 1500));
+
+        assert_eq!(
+            parse_rc_override(&frame),
+            Some([1500, 0, 1500, 0, 0, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn rc_override_full_deflection_covers_all_eight_channels() {
+        // Distinct values prove the field order. The non-zero target is
+        // deliberately ignored: robocontrol consumes only the eight base
+        // channels, which are the only ones the crate's DATA struct exposes
+        // (DESIGN D3/§1.1).
+        let msg = MavMessage::RC_CHANNELS_OVERRIDE(RC_CHANNELS_OVERRIDE_DATA {
+            target_system: 1,
+            target_component: 42,
+            chan1_raw: 1000,
+            chan2_raw: 1100,
+            chan3_raw: 2000,
+            chan4_raw: 1200,
+            chan5_raw: 1300,
+            chan6_raw: 1400,
+            chan7_raw: 1500,
+            chan8_raw: 1600,
         });
-    }
-    apply_all(pwm_dev, app, &neutral_outputs).context("apply watchdog PWM outputs")?;
-    Ok(())
-}
+        let frame = encode(&msg);
 
-/// Convert the config's raw PWM channel number (0–15) into the pca9685 Channel enum.
-///
-/// Returns `None` for any value >= 16: the PCA9685 exposes only channels 0–15,
-/// and callers must surface a clear error rather than silently mapping an
-/// invalid channel onto C0. (Normally unreachable — `config::build` rejects
-/// out-of-range `pwm_channel` values at config load time — but defense in depth.)
-fn to_pca_channel(ch: u8) -> Option<Channel> {
-    match ch {
-        0  => Some(Channel::C0),
-        1  => Some(Channel::C1),
-        2  => Some(Channel::C2),
-        3  => Some(Channel::C3),
-        4  => Some(Channel::C4),
-        5  => Some(Channel::C5),
-        6  => Some(Channel::C6),
-        7  => Some(Channel::C7),
-        8  => Some(Channel::C8),
-        9  => Some(Channel::C9),
-        10 => Some(Channel::C10),
-        11 => Some(Channel::C11),
-        12 => Some(Channel::C12),
-        13 => Some(Channel::C13),
-        14 => Some(Channel::C14),
-        15 => Some(Channel::C15),
-        _ => None,
+        assert_eq!(
+            parse_rc_override(&frame),
+            Some([1000, 1100, 2000, 1200, 1300, 1400, 1500, 1600])
+        );
+    }
+
+    #[test]
+    fn rc_override_with_trailing_bytes_parses_the_first_frame() {
+        // pymavlink's `udpout` sends one frame per datagram, but the receiver
+        // parses the first frame and ignores any tail (DESIGN §1.1).
+        let mut datagram = encode(&rc_override(1600, 1400));
+        datagram.extend_from_slice(&[0xAA; 4]);
+
+        assert_eq!(
+            parse_rc_override(&datagram),
+            Some([1600, 0, 1400, 0, 0, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn truncated_frame_is_not_rc_override() {
+        let frame = encode(&rc_override(1600, 1400));
+
+        assert_eq!(parse_rc_override(&frame[..frame.len() - 1]), None);
+    }
+
+    #[test]
+    fn heartbeat_is_not_rc_override() {
+        // A co-located 1 Hz heartbeat must not be able to refresh the watchdog,
+        // so it has to decode as "not RC traffic" here.
+        let frame = encode(&MavMessage::HEARTBEAT(HEARTBEAT_DATA::default()));
+
+        assert_eq!(parse_rc_override(&frame), None);
+    }
+
+    #[test]
+    fn garbage_is_not_rc_override() {
+        assert_eq!(parse_rc_override(&[0u8; 8]), None);
+        assert_eq!(parse_rc_override(&[]), None);
+    }
+
+    #[test]
+    fn recv_path_ignores_empty_datagrams() {
+        // A zero-byte datagram must not spin the loop or refresh the watchdog.
+        let rx = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+        rx.set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("timeout");
+        let addr = rx.local_addr().expect("local addr");
+        let tx = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+        let mut buf = [0u8; 280];
+
+        tx.send_to(&[], addr).expect("send empty datagram");
+        assert_eq!(recv_frame(&rx, &mut buf), None);
+
+        let rc = encode(&rc_override(1600, 1400));
+        tx.send_to(&rc, addr).expect("send rc override");
+        assert_eq!(
+            recv_frame(&rx, &mut buf),
+            Some([1600, 0, 1400, 0, 0, 0, 0, 0])
+        );
+    }
+
+    #[test]
+    fn recv_path_ignores_heartbeats_and_accepts_rc_override() {
+        // The watchdog refresh lives in the `Some(..)` arm of the receive
+        // loop, so a heartbeat must decode to `None` there (P3: a co-located
+        // 1 Hz heartbeat must not keep a dead RC stream alive).
+        let rx = UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+        rx.set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("timeout");
+        let addr = rx.local_addr().expect("local addr");
+        let tx = UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+        let mut buf = [0u8; 280];
+
+        let heartbeat = encode(&MavMessage::HEARTBEAT(HEARTBEAT_DATA::default()));
+        tx.send_to(&heartbeat, addr).expect("send heartbeat");
+        assert_eq!(recv_frame(&rx, &mut buf), None);
+
+        let rc = encode(&rc_override(1600, 1400));
+        tx.send_to(&rc, addr).expect("send rc override");
+        assert_eq!(
+            recv_frame(&rx, &mut buf),
+            Some([1600, 0, 1400, 0, 0, 0, 0, 0])
+        );
     }
 }
