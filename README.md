@@ -200,6 +200,10 @@ Adjust `User=` in the unit if your rover runs under a different account; the
 user needs access to `/dev/i2c-1` (the README's I2C group step above, via the
 unit's `SupplementaryGroups=i2c`).
 
+After deploying, run the wheeli-ng repository's `scripts/verify-deployment.sh
+--profile drone` to check the wfb-ng side of the link (streams, listeners,
+config drift, channel, keys) before flight.
+
 ---
 
 ## Configuration
