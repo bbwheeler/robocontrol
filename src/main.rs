@@ -212,6 +212,30 @@ fn parse_rc_override(data: &[u8]) -> Option<[u16; 8]> {
 // ── Unit Tests ──
 
 #[cfg(test)]
+mod deploy_tests {
+    /// The example systemd unit must keep the directives the README promises:
+    /// a pinned working directory (`config.toml` is resolved relative to the
+    /// process CWD), a log level, a restart policy, I2C group access, and
+    /// multi-user boot activation. Guards against drift in the shipped file.
+    #[test]
+    fn example_unit_has_required_directives() {
+        let unit = include_str!("../scripts/systemd/robocontrol.service");
+        for directive in [
+            "WorkingDirectory=",
+            "Environment=RUST_LOG=",
+            "ExecStart=",
+            "Restart=on-failure",
+            "RestartSec=",
+            "SupplementaryGroups=i2c",
+            "After=network.target",
+            "WantedBy=multi-user.target",
+        ] {
+            assert!(unit.contains(directive), "unit is missing {directive:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use mavlink::common::{HEARTBEAT_DATA, RC_CHANNELS_OVERRIDE_DATA};

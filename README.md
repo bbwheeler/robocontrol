@@ -12,7 +12,8 @@ dumb, safety-conscious actuator bridge.
 basestation (gcs_gamepad.py)
   pygame sticks → RC_CHANNELS_OVERRIDE, 64 Hz, UDP → <pi>:14550
         │
-        ▼   WFB-NG link (a transparent UDP tunnel, nothing special needed)
+        ▼   WFB-NG link (transparent UDP tunnel; drone mavlink peer must
+        │             target 127.0.0.1:14550 — see the WFB-NG section)
 robocontrol (Raspberry Pi 3B, armv7)
   UdpSocket 0.0.0.0:14550
         │   one MAVLink v2 frame per datagram
@@ -176,6 +177,31 @@ There are no command-line options: everything comes from `config.toml` (and the
 
 ---
 
+## Deployment (systemd)
+
+`scripts/systemd/robocontrol.service` is an example unit that survives reboots,
+restarts on failure, and gives the service access to `/dev/i2c-1`. Install it:
+
+```bash
+# Binary and config: robocontrol finds `config.toml` relative to its working
+# directory, so the unit pins WorkingDirectory=/etc/robocontrol — keep the
+# config there.
+sudo install -Dm755 target/release/robocontrol /usr/local/bin/robocontrol
+sudo install -Dm644 config.toml /etc/robocontrol/config.toml
+
+sudo install -Dm644 scripts/systemd/robocontrol.service \
+    /etc/systemd/system/robocontrol.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now robocontrol.service
+journalctl -u robocontrol.service -f
+```
+
+Adjust `User=` in the unit if your rover runs under a different account; the
+user needs access to `/dev/i2c-1` (the README's I2C group step above, via the
+unit's `SupplementaryGroups=i2c`).
+
+---
+
 ## Configuration
 
 `config.toml` is read at startup and validated in full before the UDP socket or
@@ -301,6 +327,23 @@ The link is a plain UDP tunnel: robocontrol has no WFB-NG-specific code or
 configuration, it just listens on `0.0.0.0:14550`. Nothing needs to be mirrored
 or forwarded explicitly.
 
+**The drone-side wfb-ng mavlink peer must deliver to robocontrol.** Upstream
+wfb-ng's `master.cfg` ships `[drone_mavlink] peer = 'listen://0.0.0.0:14560'`,
+which binds 14560 on the drone — nothing bridges 14560 to 14550, so received
+control frames go nowhere and control is dead on an otherwise healthy link. The
+rover's `/etc/wifibroadcast.cfg` must use the connect form instead:
+
+```ini
+[drone_mavlink]
+peer = 'connect://127.0.0.1:14550'   # deliver to robocontrol's listener
+```
+
+The complete, corrected drone config (video, mavlink, tunnel, audio and every
+peer section) is kept in the `wheeli-ng` repository at
+`configs/wifibroadcast-drone.cfg`. For the full end-to-end link troubleshooting
+guide — defect catalogue, checks, and corrected configs for both hosts — see
+the `basetation` repository's `docs/troubleshooting.md`.
+
 Packet loss and jitter are tolerated by design. The slew limit is per received
 frame, so a dropped frame slows a sweep rather than skipping it, and the
 PCA9685 keeps emitting the last pulse width between frames. The one hard
@@ -363,7 +406,7 @@ MAVLink receive path, and validation of the shipped `config.toml` itself.
 * Slew is per received frame, not time-based. That keeps the code pure and
   clock-free, but frame loss slows the response proportionally.
 * No telemetry is sent back to the base station.
-* No systemd unit is shipped; write your own (SIGTERM is handled) or run it from
-  a shell.
+* No systemd package is shipped; an example unit lives in `scripts/systemd/`
+  and is installed as described under [Deployment (systemd)](#deployment-systemd).
 * `linux-embedded-hal` unconditionally depends on `serialport`, so that crate is
   compiled in even though only I2C is used.
