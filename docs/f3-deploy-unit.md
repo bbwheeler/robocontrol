@@ -15,7 +15,7 @@ Spec: `basetation` repo `docs/troubleshooting.md` (branch `docs/link-troubleshoo
    - `SupplementaryGroups=i2c` for `/dev/i2c-1` access (README step 3).
    - Default `KillSignal`/`KillMode` kept: SIGTERM → clean shutdown →
      `Output::drop` writes neutral (README "Clean shutdown").
-   - `After=/Wants=network.target`, `WantedBy=multi-user.target`.
+   - `After=network.target`, `Wants=network.target`, `WantedBy=multi-user.target`.
    - Header comments carry install steps.
 2. `src/main.rs` — inline test asserting the unit carries the required
    directives (guards drift, same spirit as `shipped_config_is_valid`).
