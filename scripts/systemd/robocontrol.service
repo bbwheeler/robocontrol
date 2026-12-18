@@ -1,0 +1,40 @@
+# robocontrol.service — example unit for the RoboControl MAVLink RC bridge.
+#
+# Install:
+#   1. Install the binary and the config:
+#        sudo install -Dm755 target/release/robocontrol /usr/local/bin/robocontrol
+#        sudo install -Dm644 config.toml /etc/robocontrol/config.toml
+#      robocontrol resolves `config.toml` by name relative to its working
+#      directory (no CLI options, no built-in /etc lookup), so the unit pins
+#      WorkingDirectory=/etc/robocontrol — keep the two in sync.
+#   2. Enable and start:
+#        sudo systemctl daemon-reload
+#        sudo systemctl enable --now robocontrol.service
+#   3. Watch it:
+#        journalctl -u robocontrol.service -f
+#
+# The service user needs access to /dev/i2c-1 (README "Let your user open
+# the I2C bus"): SupplementaryGroups=i2c below. Adjust User= for your rover.
+
+[Unit]
+Description=RoboControl: MAVLink RC_CHANNELS_OVERRIDE to PCA9685 PWM bridge
+Documentation=https://git.wheeli.ca/brian/robocontrol
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=pi
+SupplementaryGroups=i2c
+WorkingDirectory=/etc/robocontrol
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/robocontrol
+Restart=on-failure
+RestartSec=3s
+# KillMode=control-group and KillSignal=SIGTERM (both defaults) are what this
+# binary wants: SIGTERM flips the stop flag, the loop exits, Output::drop
+# drives every channel to neutral before the process ends. Do not set
+# KillMode=process or KillSignal=SIGKILL here.
+
+[Install]
+WantedBy=multi-user.target

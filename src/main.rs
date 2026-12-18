@@ -212,6 +212,42 @@ fn parse_rc_override(data: &[u8]) -> Option<[u16; 8]> {
 // ── Unit Tests ──
 
 #[cfg(test)]
+mod deploy_tests {
+    /// The example systemd unit must keep the exact directives the README
+    /// promises: a pinned working directory (`config.toml` is resolved
+    /// relative to the process CWD), a log level, the installed binary path,
+    /// a restart policy, I2C group access, and multi-user boot activation.
+    /// Matching whole active lines keeps comments from satisfying the check.
+    #[test]
+    fn example_unit_has_required_directives() {
+        let unit = include_str!("../scripts/systemd/robocontrol.service");
+        let has_line = |expected: &str| unit.lines().any(|line| line.trim() == expected);
+        for directive in [
+            "WorkingDirectory=/etc/robocontrol",
+            "Environment=RUST_LOG=info",
+            "ExecStart=/usr/local/bin/robocontrol",
+            "Restart=on-failure",
+            "RestartSec=3s",
+            "SupplementaryGroups=i2c",
+            "After=network.target",
+            "Wants=network.target",
+            "WantedBy=multi-user.target",
+        ] {
+            assert!(
+                has_line(directive),
+                "unit is missing active line {directive:?}"
+            );
+        }
+        assert!(
+            unit.lines()
+                .map(str::trim)
+                .any(|line| line.starts_with("User=") && line.len() > "User=".len()),
+            "unit must set a non-empty User="
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use mavlink::common::{HEARTBEAT_DATA, RC_CHANNELS_OVERRIDE_DATA};

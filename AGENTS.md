@@ -56,7 +56,8 @@ bookworm is fine, bullseye must build natively.
 - **Shutdown**: SIGINT/SIGTERM/SIGHUP are handled. Never add `panic = "abort"` to
   a profile: it skips `Drop` and leaves the last pulse on the chip.
 - **Working directory**: `config.toml` is found relative to the current directory;
-  there are no CLI options.
+  there are no CLI options. The example unit in `scripts/systemd/` pins
+  `WorkingDirectory=/etc/robocontrol` for this reason.
 
 ### Tools
 

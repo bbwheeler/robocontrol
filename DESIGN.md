@@ -71,7 +71,7 @@ Consequences:
 | D6 | Watchdog 500 ms, refreshed only by `RC_CHANNELS_OVERRIDE` | ~32 frames of slack absorbs WFB-NG bursts; heartbeats can no longer keep a dead stick alive. |
 | D7 | One I2C write per configured channel (2 writes/frame), not a 16-channel burst | Two 6-byte transactions ≈ 1.1 ms at 100 kHz ≈ 7 % of the 15.6 ms frame interval; a 66-byte burst is ~5.9 ms ≈ 38 % and would also rewrite all 16 outputs every frame. Unchanged channels are skipped. |
 | D8 | Control state is pure and unit-tested; hardware I/O is a thin `Output` with `Drop → neutral` | Everything except the I2C calls can be tested on the host with no hardware. |
-| — | *Not built:* RC_CHANNELS support, per-channel invert, time-based slew, variable watchdog, disarm pulse, telemetry back to the GCS, systemd unit | Each adds code without a user today. Listed in README "Limitations" so the next person knows. |
+| — | *Not built:* RC_CHANNELS support, per-channel invert, time-based slew, variable watchdog, disarm pulse, telemetry back to the GCS | Each adds code without a user today. Listed in README "Limitations" so the next person knows. A systemd unit ships as an example in `scripts/systemd/` (F3). |
 
 ---
 
