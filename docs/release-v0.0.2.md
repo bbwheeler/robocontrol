@@ -147,7 +147,9 @@ install -m644 scripts/systemd/robocontrol.service "$STAGE/robocontrol.service"
 install -m644 INSTALL.md "$STAGE/INSTALL.md"
 
 tar -C target/dist -czf "$TARBALL" "robocontrol-${VERSION}-linux-armv7"
-sha256sum "$TARBALL" | tee "${TARBALL}.sha256"
+# Checksum against the bare file name, so end users can verify the attached
+# .sha256 with `sha256sum -c` from whatever directory they downloaded it to.
+(cd target/dist && sha256sum "robocontrol-${VERSION}-linux-armv7.tar.gz") | tee "${TARBALL}.sha256"
 
 tar -tzf "$TARBALL"
 git status --short   # target/dist must not appear; tarball is ignored
